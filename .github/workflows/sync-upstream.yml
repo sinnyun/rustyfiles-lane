@@ -1,0 +1,24 @@
+name: Sync upstream main
+on:
+  schedule:
+    - cron: '0 2 * * *' # 10:00 Asia/Shanghai
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: sync-upstream-main
+jobs:
+  sync:
+    if: github.repository == 'sinnyun/rustyfiles-lane' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Sync fork and verify official main is included
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          upstream=$(gh api repos/gelenmedya/rustyfiles/commits/main --jq .sha)
+          gh api -X POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main
+          base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$upstream...main" --jq .merge_base_commit.sha)
+          test "$base" = "$upstream"
+          echo "Verified upstream $upstream" >> "$GITHUB_STEP_SUMMARY"
