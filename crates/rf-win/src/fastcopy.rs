@@ -33,8 +33,9 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Storage::FileSystem::{
-    COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_RESTARTABLE, COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_MESSAGE,
+    COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_NO_BUFFERING, COPY_FILE_RESTARTABLE, COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_EXTENDED_PARAMETERS_V2, COPYFILE2_MESSAGE,
     COPYFILE2_MESSAGE_ACTION, COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE, CopyFile2, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MoveFileExW, SetFileAttributesW,
 };
@@ -613,9 +614,12 @@ fn hold_source(src: &Path) -> Option<std::fs::File> {
 const HOLD_MIN: u64 = 1 << 20;
 
 /// Restartable copies use smaller chunks and are much slower with an SMB source or destination (issue 938).
-/// A network copy cut off by a crash starts that file over; the journal still skips completed files.
+/// A network copy cut off by a crash starts that file over; the journal still skips completed files. So does one that goes past the
+/// cache ([`past_cache`]): a restartable copy writes through the cache whatever else it is asked (measured: as long to write back with
+/// both flags as through the cache alone), and starting over costs an NVMe drive about a second for every 2 GB. The resume asks this
+/// same question, so it never takes such a file's partial copy for one that can be carried on.
 fn copies_restartably(journal: bool, size: u64, src: &Path, dst: &Path) -> bool {
-    journal && size >= RESTARTABLE_MIN && !crate::drives::is_network_path(src) && !crate::drives::is_network_path(dst)
+    journal && size >= RESTARTABLE_MIN && !crate::drives::is_network_path(src) && !crate::drives::is_network_path(dst) && !past_cache(size, src, dst)
 }
 
 /// `restart`: carry on a restartable copy into an existing partial `dst`.
@@ -626,10 +630,12 @@ fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> win
     // under a millisecond has no time to be deleted halfway (issue 608 was about big files).
     let _held = (size >= HOLD_MIN).then(|| hold_source(src)).flatten();
     let (s, d) = (long_path(src), long_path(dst));
-    // Buffered, like Explorer: unbuffered writes of big files measured twice as slow
-    // (1 GB: 755 ms against Windows' 348 ms; buffered 285 against 265).
     let mut flags = if restart { 0 } else { COPY_FILE_FAIL_IF_EXISTS.0 };
-    if copies_restartably(run.restartable, size, src, dst) {
+    if past_cache(size, src, dst) {
+        flags |= COPY_FILE_NO_BUFFERING.0;
+    }
+    let restartable = copies_restartably(run.restartable, size, src, dst);
+    if restartable {
         flags |= COPY_FILE_RESTARTABLE.0;
     }
     let ctx = FileCtx { run, name: src, sent: Cell::new(0) };
@@ -640,10 +646,64 @@ fn copy_file(src: &Path, dst: &Path, size: u64, run: &Run, restart: bool) -> win
         pProgressRoutine: Some(on_chunk),
         pvCallbackContext: &ctx as *const FileCtx as *mut core::ffi::c_void,
     };
-    let r = unsafe { CopyFile2(PCWSTR(s.as_ptr()), PCWSTR(d.as_ptr()), Some(&params)) };
+    let mut r = Err(windows::core::Error::from(E_INVALIDARG));
+    if !restartable && big_blocks(size, src, dst) {
+        let big = COPYFILE2_EXTENDED_PARAMETERS_V2 {
+            dwSize: std::mem::size_of::<COPYFILE2_EXTENDED_PARAMETERS_V2>() as u32,
+            dwCopyFlags: params.dwCopyFlags,
+            pfCancel: params.pfCancel,
+            pProgressRoutine: params.pProgressRoutine,
+            pvCallbackContext: params.pvCallbackContext,
+            ioDesiredSize: BIG_BLOCK,
+            ..Default::default()
+        };
+        // (the first fields are the older structure's: `dwSize` tells Windows which of the two it was given)
+        r = unsafe { CopyFile2(PCWSTR(s.as_ptr()), PCWSTR(d.as_ptr()), Some((&raw const big).cast())) };
+    }
+    // small files, and Windows 10, which does not know the newer structure and refuses it before it touches a file
+    if r.as_ref().is_err_and(|e| e.code() == E_INVALIDARG) {
+        r = unsafe { CopyFile2(PCWSTR(s.as_ptr()), PCWSTR(d.as_ptr()), Some(&params)) };
+    }
     // whatever the callback didn't count (an empty file reports no chunk)
     run.add(size.max(1).saturating_sub(ctx.sent.get()), None);
     r
+}
+
+/// How much Windows is asked to read and write at a time for a file that is worth it ([`big_blocks`]).
+const BIG_BLOCK: u32 = 16 << 20;
+
+/// Whether a copy is asked for in blocks of [`BIG_BLOCK`] and not in Windows' own, smaller ones: a file of 64 MB or more between
+/// internal NVMe drives, or inside one. Measured 2026-12-26 from one NVMe drive to another, the source in the file cache already, own
+/// blocks / 16 MB: 4.3 GB past the cache 2.3 s / 1.0 s, 1 GB through it 0.24 s / 0.21 s; 8, 32 and 64 MB were no better. On a slow disk
+/// or a network a block that size would take long, and the progress and Cancel wait for it, so there it stays Windows' choice.
+fn big_blocks(size: u64, src: &Path, dst: &Path) -> bool {
+    size >= 64 << 20 && [src, dst].iter().all(|p| is_nvme(crate::drives::disk_kind(p)) && is_nvme(kind_for(p)))
+}
+
+/// A file of at least this size is written past the file cache where the disks allow it ([`past_cache`]).
+const PAST_CACHE_MIN: u64 = 2 << 30;
+
+/// Whether a file of `size` bytes skips the file cache (`COPY_FILE_NO_BUFFERING`): the very big ones, from one internal NVMe drive to
+/// another.
+///
+/// Through the cache such a copy is reported done long before it is on the disk: Windows writes the cache back for up to a minute
+/// afterwards, while the disk stays busy and the cache has pushed out what other programs had in it. Measured 2026-12-26, NVMe to
+/// NVMe, done / on the disk: a 4.3 GB file 1.7 s / 28 s through the cache and 1.7 to 1.8 s / the same past it; four files of 2 GB at
+/// once 1.6 s / 23 to 28 s and 1.5 to 1.7 s / the same.
+///
+/// Everything else keeps the cache. A 1 GB file is done in 0.3 s there and takes 0.5 s past it. Inside one drive it made no
+/// difference for the big files (3 to 10 s either way), and 120 files of about 27 MB copied at once took 0.75 s through the cache and
+/// 1.4 s past it. A disk that is not known to be an internal NVMe drive may be slower than the memory and would hold the copy up.
+fn past_cache(size: u64, src: &Path, dst: &Path) -> bool {
+    // (asked of Windows, not of the kind chosen by hand in Settings › Advanced, except that a drive marked as anything else there
+    // is taken at that word)
+    size >= PAST_CACHE_MIN
+        && volume_key(src) != volume_key(dst)
+        && [src, dst].iter().all(|p| is_nvme(crate::drives::disk_kind(p)) && is_nvme(kind_for(p)))
+}
+
+fn is_nvme(kind: crate::drives::DiskKind) -> bool {
+    matches!(kind, crate::drives::DiskKind::NvmeSsd | crate::drives::DiskKind::DramlessSsd)
 }
 
 /// Moves `from` over `to` (replacing it when asked), clearing a read-only flag in the way.
@@ -1740,12 +1800,43 @@ mod tests {
         let big = super::RESTARTABLE_MIN;
         let local = std::env::temp_dir().join("big.bin");
         assert!(super::copies_restartably(true, big, &local, &local));
+        // (between two NVMe drives such a file goes past the cache instead: never both, so a resume knows which one was cut off)
+        assert!(!super::past_cache(big, &local, &local), "inside one drive: through the cache");
+        for other in ('C'..='Z').map(|l| std::path::PathBuf::from(format!(r"{l}:\big.bin"))) {
+            assert!(!super::past_cache(super::PAST_CACHE_MIN - 1, &local, &other), "under 2 GB: through the cache");
+            assert_ne!(super::copies_restartably(true, big, &local, &other), super::past_cache(big, &local, &other) || crate::drives::is_network_path(&other));
+        }
+        let gone = Path::new(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\big.bin");
+        assert!(!super::past_cache(big, gone, &local) && !super::past_cache(big, &local, gone), "a disk that does not say what it is");
+        assert!(super::copies_restartably(true, big, gone, &local), "stays restartable");
         assert!(!super::copies_restartably(true, big - 1, &local, &local), "under 2 GB: plain");
         assert!(!super::copies_restartably(false, big, &local, &local), "no journal: plain");
         for network in [Path::new(r"\\server\share\big.bin"), Path::new(r"\\?\UNC\server\share\big.bin")] {
             assert!(!super::copies_restartably(true, big, network, &local));
             assert!(!super::copies_restartably(true, big, &local, network));
+            assert!(!super::past_cache(big, network, &local) && !super::past_cache(big, &local, network));
         }
+    }
+
+    /// A file above the size for big blocks arrives whole, whether this disk gets them or not, an odd length included.
+    #[test]
+    fn a_file_copied_in_big_blocks_is_the_same_file() {
+        let dir = std::env::temp_dir().join(format!("rf-bigblock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("to")).unwrap();
+        let (src, dst) = (dir.join("a.bin"), dir.join("to").join("a.bin"));
+        let data: Vec<u8> = (0..(70usize << 20) + 4321).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        std::fs::write(&src, &data).unwrap();
+        assert!(!super::big_blocks((64 << 20) - 1, &src, &dst), "a small file: Windows' own blocks");
+        let network = Path::new(r"\\server\share\a.bin");
+        assert!(!super::big_blocks(1 << 32, network, &dst) && !super::big_blocks(1 << 32, &src, network));
+        let go = || {
+            let tracker = Arc::new(Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false))));
+            super::transfer(Transfer::Copy, &[src.clone()], &dir.join("to"), tracker)
+        };
+        go().unwrap();
+        assert!(std::fs::read(&dst).unwrap() == data);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Issue 608: while a file is copied it can't be deleted or renamed away, and can still be read and copied.

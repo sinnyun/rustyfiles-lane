@@ -124,7 +124,8 @@ fn app_id_of(key: &str, exe: &str) -> Option<String> {
 pub fn pin_from_app(app: &DockApp) -> Option<OwnPin> {
     let launch = app.launch.as_ref()?;
     let (launch_rec, exe, aumid) = match launch {
-        Launch::Link(path) => (LaunchRec::Link { path: path.clone() }, None, None),
+        // (a browser's site that is known by its Start menu shortcut keeps its id: its window is found by nothing else)
+        Launch::Link(path) => (LaunchRec::Link { path: path.clone() }, None, Some(app.key.to_lowercase()).filter(|key| is_uuid(key))),
         Launch::Exe { path, args } => {
             let exe = path.to_string_lossy().to_lowercase();
             let id = app_id_of(&app.key, &exe);
@@ -389,6 +390,17 @@ impl PinFile {
         }
     }
 
+    /// Moves a launcher of the left island's list to the place of another one there. False when either is not on it, or nothing moves.
+    pub fn move_left(&mut self, app: &DockApp, target: &DockApp) -> bool {
+        let (Some(from), Some(to)) = (self.find_left(app), self.find_left(target)) else { return false };
+        if from == to {
+            return false;
+        }
+        let pin = self.left.remove(from);
+        self.left.insert(to, pin);
+        true
+    }
+
     /// Puts a launcher at the end of the left island's list. A pin of the middle island that is the same launcher MOVES there (an
     /// app is on one list only). False when the left island has it already.
     pub fn pin_left(&mut self, pin: OwnPin) -> bool {
@@ -413,6 +425,9 @@ impl PinFile {
             return false;
         }
         match self.find(app) {
+            // (a site window not yet known by its shortcut starts as its browser does: the pin found by that program is the
+            // browser's, and it is not the one to move)
+            Some(i) if !app.pinned && is_uuid(&app.key) && self.pins[i].aumid.as_deref() != Some(app.key.as_str()) => false,
             Some(i) => {
                 let own = self.pins.remove(i);
                 self.left.push(own);
@@ -679,7 +694,8 @@ pub fn heal(path: &Path) -> usize {
     let list_dirs = |d: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(d).map(|r| r.flatten().filter(|e| e.path().is_dir()).map(|e| e.path()).collect()).unwrap_or_default()
     };
-    let mut changed = repair_store_pins(&mut file.pins, super::identity::store_id);
+    let mut changed = repair_store_pins_with(&mut file.pins, &file.left, super::identity::repair_store_id);
+    changed += repair_store_pins_with(&mut file.left, &file.pins, super::identity::repair_store_id);
     changed += repair_link_pins(&mut file.pins, super::pins::pinned_from_shortcut);
     changed += repair_link_pins(&mut file.left, super::pins::pinned_from_shortcut);
     let started: Vec<PathBuf> = file.pins.iter().chain(&file.left).filter_map(|p| match &p.launch {
@@ -739,8 +755,13 @@ pub fn heal(path: &Path) -> usize {
 /// Older pins made from a running Store window kept its versioned executable and lost the window icon on close (#3961).
 /// Only repair plain executable pins. If Start already supplied the same pin, keep its position and picture.
 /// An id the window set at run time is no package's, so it does not make the pin another app's.
+#[cfg(test)]
 fn repair_store_pins(pins: &mut Vec<OwnPin>, resolve: impl Fn(&Path) -> Option<String>) -> usize {
-    let mut known: Vec<String> = pins.iter().filter_map(|p| match &p.launch {
+    repair_store_pins_with(pins, &[], resolve)
+}
+
+fn repair_store_pins_with(pins: &mut Vec<OwnPin>, other: &[OwnPin], resolve: impl Fn(&Path) -> Option<String>) -> usize {
+    let mut known: Vec<String> = pins.iter().chain(other).filter_map(|p| match &p.launch {
         LaunchRec::Packaged { id } => Some(id.to_lowercase()),
         _ => None,
     }).collect();
@@ -907,6 +928,19 @@ mod tests {
         assert_eq!(repair_store_pins(&mut pins, |_| Some(id.into())), 1);
         assert_eq!(pins[0].launch, LaunchRec::Packaged { id: id.into() });
         assert_eq!(pins[1], named("other_family!app"));
+        // a stale Store pin on the left island is repaired too, and dropped if the middle island already holds that package
+        let left_path = Path::new(r"C:\Apps\sample.exe");
+        let mut left = vec![plain_pin_for_left(left_path)];
+        assert_eq!(repair_store_pins_with(&mut left, &[], |_| Some(id.into())), 1);
+        assert_eq!(left[0].launch, LaunchRec::Packaged { id: id.into() });
+        let mut dup_left = vec![plain_pin_for_left(left_path)];
+        assert_eq!(repair_store_pins_with(&mut dup_left, &left, |_| Some(id.into())), 1);
+        assert!(dup_left.is_empty());
+    }
+
+    fn plain_pin_for_left(path: &Path) -> OwnPin {
+        OwnPin { name: "Left Sample".into(), aumid: None, exe: Some(path.to_string_lossy().to_lowercase()),
+            launch: LaunchRec::Exe { path: path.to_path_buf(), args: String::new() }, icon: IconRec::File { path: path.to_path_buf() }, screen: None }
     }
 
     #[test]
@@ -959,6 +993,15 @@ mod tests {
         assert!(!f.pin_left(OwnPin::from_pinned(&a)));
         assert!(f.pin_left(OwnPin::from_pinned(&b)));
         assert!(f.pins.is_empty() && f.left.len() == 3);
+        // dragged to another place among the launchers (A, C, B): it takes the place of the one it is let go on, both ways
+        let names = |f: &PinFile| f.left.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let mut m = f.clone();
+        let app_b = dock_app("B", r"c:\b.exe", Some(b.launch.clone()), true);
+        assert!(m.move_left(&running_a, &app_b));
+        assert_eq!(names(&m), ["C", "B", "A"]);
+        assert!(m.move_left(&running_a, &c));
+        assert_eq!(names(&m), ["A", "C", "B"]);
+        assert!(!m.move_left(&running_a, &running_a));
         // the list survives the file, a launcher whose program is gone stays in it and out of the island
         let back = PinFile::parse(&f.to_json()).unwrap();
         assert_eq!(back, f);
@@ -1248,6 +1291,43 @@ mod tests {
         // (a program with no folder in its name is its own key too)
         let bare = dock_app("Notepad", "n.exe", Some(Launch::Exe { path: PathBuf::from("n.exe"), args: String::new() }), false);
         assert_eq!(pin_from_app(&bare).unwrap().aumid, None);
+    }
+
+    #[test]
+    fn a_running_site_is_pinned_beside_its_browser_and_never_in_its_place() {
+        const SITE: &str = "0b0e4c1a-1111-2222-3333-444455556666";
+        let exe = r"C:\B\browser.exe";
+        let browser = OwnPin::from_pinned(&PinnedApp {
+            name: "Browser".into(),
+            aumid: Some("0123456789abcdef".into()),
+            exe: Some(exe.to_lowercase()),
+            launch: Launch::Exe { path: exe.into(), args: String::new() },
+            icon: IconSource::File(exe.into()),
+        });
+        let with_browser = || PinFile { seeded: true, pins: vec![browser.clone()], ..PinFile::default() };
+        // the site's running window, known by its Start menu shortcut (`model::use_site_shortcuts`)
+        let (link, picture) = (Launch::Link(PathBuf::from(r"C:\Start\Web Apps\Example.lnk")), IconSource::File(PathBuf::from(r"C:\icons\example.ico")));
+        let site = DockApp { icon: picture.clone(), ..dock_app("Example", SITE, Some(link.clone()), false) };
+        let mut f = with_browser();
+        assert!(!f.is_pinned(&site) && !f.unpin(&site), "the browser's pin is not the site's");
+        // moved to the left island: a launcher of its own, with its id, and the browser's pin stays where it is
+        assert!(f.pin_left_app(&site));
+        assert_eq!((f.pins.as_slice(), f.left[0].aumid.as_deref()), (std::slice::from_ref(&browser), Some(SITE)));
+        // while its shortcut is not known yet it starts as the browser does: a drag to the left island moves nothing and adds nothing
+        let mut f = with_browser();
+        assert!(!f.pin_left_app(&dock_app("Browser", SITE, Some(Launch::Exe { path: exe.into(), args: String::new() }), false)));
+        assert_eq!((f.pins.as_slice(), f.left.len()), (std::slice::from_ref(&browser), 0));
+        // "Pin to the dock" and "Pin to this screen only" pin the site, with its id
+        assert!(f.pin(&site) && !f.pin(&site) && f.pin_on(&site, Some("side".into()), |_| true));
+        assert_eq!(f.pins.iter().map(|p| (p.name.as_str(), p.aumid.as_deref(), p.screen.as_deref())).collect::<Vec<_>>(), [("Browser", Some("0123456789abcdef"), None), ("Example", Some(SITE), Some("side"))]);
+        // its window closed and the file read again: the pin is there, with the site's name and picture, and starts the site
+        let read = PinFile::parse(&f.to_json()).unwrap();
+        let items = super::super::model::merge(&read.alive(|_| true), vec![], 0);
+        let super::super::model::DockItem::App(idle) = &items[1] else { panic!("the pin is not shown") };
+        assert_eq!((idle.name.as_str(), idle.pinned, idle.running(), &idle.launch, &idle.icon), ("Example", true, false, &Some(link), &picture));
+        // "Remove" takes that pin and no other
+        assert!(f.unpin(&site));
+        assert_eq!(f.pins, [browser]);
     }
 
     #[test]

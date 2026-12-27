@@ -99,6 +99,12 @@ pub struct Preview {
     player: Option<PlayerUi>,
     /// The file whose playback was last stopped part way, where (seconds) and its length: Play on it goes on from there (`left_at`).
     resume: Option<(PathBuf, f64, f64)>,
+    #[cfg(windows)]
+    settle_jpeg: Option<Task<()>>,
+    #[cfg(windows)]
+    draft: Option<std::sync::Arc<RenderImage>>,
+    #[cfg(windows)]
+    draft_task: Option<(u32, Task<()>)>,
     /// Keep a picture briefly between files of one kind, until the target is refreshed.
     last_thumb: Option<(std::sync::Arc<RenderImage>, u32)>,
     /// An item inside an archive and its extracted copy (thumbnails come from the copy).
@@ -449,6 +455,12 @@ impl Preview {
             _extra_task: None,
             player: None,
             resume: None,
+            #[cfg(windows)]
+            settle_jpeg: None,
+            #[cfg(windows)]
+            draft: None,
+            #[cfg(windows)]
+            draft_task: None,
             last_thumb: None,
             archive_copy: None,
             _archive_task: None,
@@ -483,6 +495,15 @@ impl Preview {
         cx.notify();
     }
 
+    /// Lets the temporary picture go. Dropping the `Arc` alone would leave it in the window's sprite atlas, one for every photo
+    /// passed on the way (see `ImageCache::release_evicted`, which waits for the end of the update for the same reason).
+    #[cfg(windows)]
+    fn free_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(im) = self.draft.take() {
+            cx.defer(move |cx| cx.drop_image(im, None));
+        }
+    }
+
     /// The thumbnail to draw for `e`, with a short hold between files of one kind.
     fn thumb_or_hold(&mut self, dir: &Path, e: &Entry, size: u32, cx: &mut Context<Self>) -> Option<std::sync::Arc<RenderImage>> {
         // an item inside an archive: its extracted copy, once there
@@ -494,6 +515,18 @@ impl Preview {
         let dir = copy_dir.as_deref().unwrap_or(dir);
         let wants = has_picture_to_ask(e);
         let want = pane_ask_px(e, size);
+        #[cfg(windows)]
+        let local_jpeg = wants && !e.is_cloud_placeholder() && !e.is_dir()
+            && (4 << 20..=32 << 20).contains(&e.size)
+            && (e.ext.eq_ignore_ascii_case("jpg") || e.ext.eq_ignore_ascii_case("jpeg"))
+            && !rf_win::ftp::is_remote(dir) && !rf_win::sftp::is_sftp(dir)
+            && !crate::nav_touch::may_hold_archive(dir) && copy_dir.is_none();
+        // On key repeat let the draft run, but keep the urgent workers free
+        // for the photo the user stops on. Never postpone a cached revisit.
+        #[cfg(windows)]
+        let defer = local_jpeg && self.settle_jpeg.is_some() && !self.images.read(cx).pane_photo_cached(dir, e, want);
+        #[cfg(windows)]
+        let wants = wants && !defer;
         if wants {
             self.trace.asked(want, true, self.last_thumb.is_some());
         }
@@ -501,9 +534,45 @@ impl Preview {
         let thumb = if wants { self.images.update(cx, |c, cx| c.pane_picture(dir, e, want, cx)) } else { None };
         match thumb {
             Some(im) => {
+                #[cfg(windows)]
+                {
+                    self.draft_task = None;
+                    self.free_draft(cx);
+                }
                 self.trace.shown();
                 self.last_thumb = Some((im.clone(), hold_generation(dir, e)));
                 Some(im)
+            }
+            #[cfg(windows)]
+            None if local_jpeg => {
+                let generation = hold_generation(dir, e);
+                if self.draft_task.as_ref().is_none_or(|(g, _)| *g != generation) {
+                    self.free_draft(cx);
+                    let path = dir.join(&*e.name);
+                    let len = e.size;
+                    let work = cx.background_spawn(async move { rf_win::dc_thumb::pane_draft(&path, len) });
+                    self.draft_task = Some((generation, cx.spawn(async move |this, cx| {
+                        let Some(b) = work.await else { return };
+                        let Some(im) = crate::image_cache::to_render_image(&b) else { return };
+                        let _ = this.update(cx, |pv, cx| {
+                            if crate::preview_trace::on() {
+                                crate::preview_trace::mark(&format!("JPEG draft ready after {:.1} ms", pv.changed_at.elapsed().as_secs_f64() * 1000.));
+                            }
+                            pv.free_draft(cx);
+                            pv.draft = Some(im);
+                            cx.notify();
+                        });
+                        cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                        let _ = this.update(cx, |pv, cx| {
+                            pv.free_draft(cx);
+                            cx.notify();
+                        });
+                    })));
+                }
+                self.draft.clone().or_else(|| {
+                    let (picture, generation) = self.last_thumb.as_ref()?;
+                    (self.changed_at.elapsed() < HOLD && *generation == hold_generation(dir, e)).then(|| picture.clone())
+                })
             }
             None if wants && self.changed_at.elapsed() < HOLD => {
                 let (picture, generation) = self.last_thumb.as_ref()?;
@@ -698,14 +767,9 @@ impl Preview {
     }
 
     fn maybe_autoplay(&mut self, path: &Path, cat: Category, playable: bool, real: Option<&PathBuf>, window: &Window, cx: &mut Context<Self>) {
-        if !playable
-            || !matches!(cat, Category::Video)
-            || self.is_hidden()
-            || self.player.is_some()
-            || self._autoplay_task.is_some()
-            || real.is_none()
-            || !cx.global::<crate::settings::Settings>().preview_autoplay_video
-        {
+        let s = cx.global::<crate::settings::Settings>();
+        let Some(video) = should_autoplay(cat, s.preview_autoplay_video, s.preview_autoplay_audio) else { return };
+        if !playable || self.is_hidden() || self.player.is_some() || self._autoplay_task.is_some() || real.is_none() {
             return;
         }
         let Some(owner) = Self::owner(window) else { return };
@@ -718,7 +782,7 @@ impl Preview {
                     return;
                 }
                 if pv.target.as_ref().is_some_and(|(p, _)| *p == target_path) && pv.real_of(&target_path).is_some() {
-                    pv.player_start(true, owner, cx);
+                    pv.player_start(video, owner, cx);
                 }
             });
         }));
@@ -1352,6 +1416,23 @@ impl Preview {
         }
         if should_reset_scroll(&self.target, &target) {
             self.scroll.set_offset(point(px(0.), px(0.)));
+        }
+        #[cfg(windows)]
+        {
+            self.draft_task = None;
+            self.free_draft(cx);
+            // Dropping the timer on a new selection cancels the previous request.
+            let repeat = self.changed_at.elapsed() < std::time::Duration::from_millis(100)
+                && matches!((&self.target, &target), (Some((old, _)), Some((path, e)))
+                    if old != path && (4 << 20..=32 << 20).contains(&e.size)
+                        && (e.ext.eq_ignore_ascii_case("jpg") || e.ext.eq_ignore_ascii_case("jpeg")));
+            self.settle_jpeg = repeat.then(|| cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(62)).await;
+                let _ = this.update(cx, |pv, cx| {
+                    pv.settle_jpeg = None;
+                    cx.notify();
+                });
+            }));
         }
         self.target = target;
         self.changed_at = std::time::Instant::now();
@@ -2551,7 +2632,8 @@ mod tests {
     fn the_pane_asks_for_a_programs_and_shortcuts_own_icon_at_256_px() {
         use super::{has_picture_to_ask, pane_ask_px};
         let file = |name: &str| Entry::new(name, EntryKind::File, 0, 0, 0, 0);
-        for name in ["setup.exe", "tool.scr", "Game.lnk", "docs.url"] {
+        // Installers also have a per-file icon in the list and the preview pane (issue 6436).
+        for name in ["setup.exe", "tool.scr", "Game.lnk", "docs.url", "data.msi", "setup.appinstaller"] {
             let e = file(name);
             assert!(has_picture_to_ask(&e), "{name}: its icon is its own picture");
             assert_eq!(pane_ask_px(&e, 1280), 256, "{name}: asked at Windows' largest icon, not at the box");
@@ -2561,7 +2643,7 @@ mod tests {
         assert!(has_picture_to_ask(&photo));
         assert_eq!(pane_ask_px(&photo, 384), 384);
         // a type icon is no picture to ask for, and neither is a folder named like a program
-        for e in [file("lib.dll"), file("data.msi"), file("notes.txt"), Entry::new("setup.exe", EntryKind::Dir, 0, 0, 0, 0x10)] {
+        for e in [file("lib.dll"), file("notes.txt"), Entry::new("setup.exe", EntryKind::Dir, 0, 0, 0, 0x10)] {
             assert!(!has_picture_to_ask(&e), "{}", e.name);
             assert_eq!(pane_ask_px(&e, 384), 384, "{}", e.name);
         }
@@ -2697,6 +2779,26 @@ mod tests {
         std::fs::write(&bin, [0u8, 1, 0, 2, 0, 3, 4]).unwrap();
         assert_eq!(super::read_text_head(&bin), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autoplay_follows_video_and_audio_switches() {
+        use super::Category;
+        assert_eq!(super::should_autoplay(Category::Video, false, false), None);
+        assert_eq!(super::should_autoplay(Category::Video, true, false), Some(true));
+        assert_eq!(super::should_autoplay(Category::Audio, false, false), None);
+        assert_eq!(super::should_autoplay(Category::Audio, true, false), None);
+        assert_eq!(super::should_autoplay(Category::Audio, false, true), Some(false));
+        assert_eq!(super::should_autoplay(Category::Image, true, true), None);
+    }
+}
+
+/// Whether `cat` should autoplay in the preview pane: `Some(true)` for video, `Some(false)` for audio, or `None` (issue 6383).
+fn should_autoplay(cat: Category, video: bool, audio: bool) -> Option<bool> {
+    match cat {
+        Category::Video if video => Some(true),
+        Category::Audio if audio => Some(false),
+        _ => None,
     }
 }
 

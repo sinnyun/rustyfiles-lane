@@ -171,10 +171,18 @@ pub mod accent {
         AccentPalette { shades: [mix(base, w, 0.60), mix(base, w, 0.40), mix(base, w, 0.20), base, mix(base, 0, 0.20), mix(base, 0, 0.40), mix(base, 0, 0.60)] }
     }
 
+    /// A colour as the user writes it: "#1A2B3C", "1a2b3c", or the short "#abc", as rf-win reads it. `None` for anything else.
     pub fn parse_hex(text: &str) -> Option<u32> {
         let s = text.trim().trim_start_matches('#');
-        if s.len() != 6 { return None; }
-        u32::from_str_radix(s, 16).ok()
+        // (`from_str_radix` alone takes a sign: "+12345" was a colour)
+        if !s.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        let n = u32::from_str_radix(s, 16).ok()?;
+        match s.len() {
+            6 => Some(n),
+            // each digit twice: "abc" is "aabbcc"
+            3 => Some((n >> 8) * 0x11_0000 | (n >> 4 & 0xF) * 0x1100 | (n & 0xF) * 0x11),
+            _ => None,
+        }
     }
 
     pub fn to_hex(color: u32) -> String { format!("#{:06X}", color & 0x00FF_FFFF) }
@@ -199,6 +207,18 @@ pub mod accent {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// The same colours as rf-win's `parse_hex` takes and refuses.
+        #[test]
+        fn a_colour_is_read_as_the_user_writes_it() {
+            assert_eq!(parse_hex("#1A2B3C"), Some(0x1A2B3C));
+            assert_eq!(parse_hex("  1a2b3c "), Some(0x1A2B3C));
+            assert_eq!(parse_hex("#abc"), Some(0xAABBCC));
+            assert_eq!(parse_hex("#000000"), Some(0));
+            for bad in ["", "#", "#12345", "#1234567", "turuncu", "#GGGGGG", "12 34 56", "+12345", "#+ab"] {
+                assert_eq!(parse_hex(bad), None, "{bad:?}");
+            }
+        }
 
         #[test]
         fn kde_accent_and_window_colour_are_read() {
@@ -1094,10 +1114,10 @@ pub mod drives {
         crate::devices::scan().into_iter().filter(|v| v.mount.as_ref().is_some_and(|m| p.starts_with(m))).max_by_key(|v| v.mount.as_ref().map_or(0, |m| m.as_os_str().len()))
     }
     // (GVfs's folders too: one FUSE mount holds every place it connected, so its file system type says nothing)
-    pub fn is_network_path(p: &Path) -> bool { crate::gvfs::is_mounted_path(p) || volume_of(p).is_some_and(|v| v.network) }
+    pub fn is_network_path(p: &Path) -> bool { crate::gvfs::is_mounted_path(p) || crate::kio::is_mounted_path(p) || volume_of(p).is_some_and(|v| v.network) }
     pub fn external_bus(letter: char) -> bool { list_drives().iter().any(|d| d.letter.eq_ignore_ascii_case(&letter) && d.external) }
     pub fn is_removable(path: &Path) -> bool { volume_of(path).is_some_and(|v| v.removable) }
-    pub fn slow_to_read(path: &Path) -> bool { crate::gvfs::is_mounted_path(path) || volume_of(path).is_some_and(|v| v.network || v.rotational) }
+    pub fn slow_to_read(path: &Path) -> bool { crate::gvfs::is_mounted_path(path) || crate::kio::is_mounted_path(path) || volume_of(path).is_some_and(|v| v.network || v.rotational) }
     pub fn drive_mask() -> u32 { crate::devices::mask() }
     pub fn seek_penalty(path: &Path) -> Option<bool> { volume_of(path).filter(|v| !v.network).map(|v| v.rotational) }
 
@@ -1637,6 +1657,8 @@ pub mod fileinfo {
             created_ms: ms(meta.created()),
             modified_ms: ms(meta.modified()),
             accessed_ms: ms(meta.accessed()),
+            // (Properties reads the program from here, as on Windows; a folder has none)
+            opens_with: if is_dir { None } else { opens_with(path) },
             ..Default::default()
         })
     }
@@ -1653,7 +1675,8 @@ pub mod fileinfo {
         }
     }
     pub fn size_on_disk(_path: &Path) -> Option<u64> { None }
-    pub fn opens_with(_path: &Path) -> Option<String> { None }
+    /// The program a double-click opens `path` with, by name (the desktop's default for its type).
+    pub fn opens_with(path: &Path) -> Option<String> { crate::openwith::default_app_name(path) }
     pub fn type_name(_path: &Path) -> Option<String> { None }
     pub fn zone_blocked(_path: &Path) -> bool { false }
     pub fn streams(_path: &Path) -> Vec<(String, u64)> { Vec::new() }
@@ -1796,6 +1819,9 @@ pub mod fileops {
     pub fn delete(paths: &[PathBuf], permanent: bool) -> anyhow::Result<bool> {
         crate::ops::delete_tracked(paths, permanent, &quiet())
     }
+    pub fn delete_on_device(paths: &[PathBuf], tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+        delete_tracked(paths, true, tracker)
+    }
     pub fn delete_tracked(paths: &[PathBuf], permanent: bool, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
         crate::ops::delete_tracked(paths, permanent, &tracker)
     }
@@ -1864,15 +1890,15 @@ pub mod fileops {
             Err(std::io::Error::last_os_error())
         }
     }
+    /// The first free name in `dir`: `stem` and `ext`, then "stem (2)", … `ext` comes with its dot (".png"), as the app gives it to
+    /// rf-win's: a dot put here as well named a pasted picture "x..png".
     pub fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-        let base = if ext.is_empty() { stem.to_string() } else { format!("{stem}.{ext}") };
-        let first = dir.join(&base);
+        let first = dir.join(format!("{stem}{ext}"));
         // (a link that leads nowhere has its name all the same: `exists` asks where it leads)
         let free = |p: &Path| std::fs::symlink_metadata(p).is_err();
         if free(&first) { return first; }
         for n in 2..=9999 {
-            let name = if ext.is_empty() { format!("{stem} ({n})") } else { format!("{stem} ({n}).{ext}") };
-            let p = dir.join(name);
+            let p = dir.join(format!("{stem} ({n}){ext}"));
             if free(&p) { return p; }
         }
         first
@@ -1886,7 +1912,8 @@ pub mod fileops {
         anyhow::bail!("shell folders are not implemented on Linux yet")
     }
     pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
-        let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+        // (the dot stays with the extension)
+        let (stem, ext) = name.split_at(name.rfind('.').unwrap_or(name.len()));
         let p = unique_name(dir, stem, ext);
         // (never an existing file, whatever took the name meanwhile)
         std::fs::File::create_new(&p)?;
@@ -1902,6 +1929,21 @@ pub mod fileops {
             let _ = std::fs::remove_dir_all(&d);
             std::fs::create_dir_all(&d).unwrap();
             d
+        }
+
+        /// The extension comes with its dot, as the app passes it: a pasted picture was named "x..png".
+        #[test]
+        fn a_free_name_has_one_dot_before_its_extension() {
+            let d = folder("unique");
+            assert_eq!(super::unique_name(&d, "pasted", ".png"), d.join("pasted.png"));
+            std::fs::write(d.join("pasted.png"), b"").unwrap();
+            assert_eq!(super::unique_name(&d, "pasted", ".png"), d.join("pasted (2).png"));
+            // no extension: a folder
+            assert_eq!(super::new_folder(&d, "New folder").unwrap(), d.join("New folder"));
+            assert_eq!(super::new_folder(&d, "New folder").unwrap(), d.join("New folder (2)"));
+            assert_eq!(super::new_text_file(&d, "a.b.txt").unwrap(), d.join("a.b.txt"));
+            assert_eq!(super::new_text_file(&d, "a.b.txt").unwrap(), d.join("a.b (2).txt"));
+            let _ = std::fs::remove_dir_all(&d);
         }
 
         #[test]
@@ -4035,6 +4077,9 @@ pub mod known {
         }
     }
 
+    /// (Windows moves a user folder and leaves its first place known; here a pin stays where it is)
+    pub fn default_places() -> Vec<(KnownFolder, PathBuf)> { Vec::new() }
+
     pub fn known_folders() -> Vec<(KnownFolder, PathBuf)> {
         [
             KnownFolder::Profile,
@@ -4627,6 +4672,7 @@ pub mod portable {
 
     pub fn data_dir_for(_exe: &Path, _is_file: &dyn Fn(&Path) -> bool) -> Option<PathBuf> { None }
     pub fn data_dir() -> Option<PathBuf> { None }
+    pub fn can_go_away() -> bool { false }
     pub fn launcher() -> Option<PathBuf> { None }
     pub fn mark_window(_hwnd: isize, _app_id: &str) {}
 }
@@ -5078,6 +5124,9 @@ pub mod recycle {
         list().ok().map(|v| !v.is_empty())
     }
 
+    /// Where the last read of the bin stands: only Windows' reader says.
+    pub fn reading_now() -> String { String::new() }
+
     pub fn load_records(
         batch: usize,
         cancel: &dyn Fn() -> bool,
@@ -5096,13 +5145,8 @@ pub mod recycle {
 }
 
 pub mod rotate {
-    use std::path::Path;
-
-    pub fn can_rotate(_p: &Path) -> bool { false }
-    pub fn next_orientation(cur: u16, _clockwise: bool) -> u16 { cur }
-    pub fn rotate(_path: &Path, _clockwise: bool) -> anyhow::Result<()> {
-        anyhow::bail!("rotate not implemented on Linux yet")
-    }
+    // Turning pictures 90 degrees is rotate_image.rs's.
+    pub use crate::rotate_image::{can_rotate, next_orientation, rotate};
 }
 
 pub mod runcmd {
@@ -5777,11 +5821,15 @@ pub mod thumbs {
     }
     pub fn has_own_picture(_name: &str) -> bool { false }
     pub fn folder_has_own_icon(_attrs: u32) -> bool { false }
-    pub fn has_unique_icon(_ext: &str) -> bool { false }
+    /// A `.desktop` file names its own icon (issue 6335); every other type has one icon for all its files, the app's own.
+    pub fn has_unique_icon(ext: &str) -> bool { crate::desktop_icon::is_desktop_file(ext) }
     pub fn picture_only(path: &Path, size: u32) -> Option<Bgra> { crate::thumbnails::thumbnail(path, size) }
     pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
         // (a file type's icon is the app's own on Linux, from its icon set: only a file's own picture is made here)
         if kind == Kind::Icon {
+            if path.extension().and_then(|e| e.to_str()).is_some_and(crate::desktop_icon::is_desktop_file) {
+                return crate::desktop_icon::icon(path, size).ok_or_else(|| anyhow::anyhow!("no icon named, or none found"));
+            }
             anyhow::bail!("no file icons from the system on Linux");
         }
         crate::thumbnails::thumbnail(path, size).ok_or_else(|| anyhow::anyhow!("no thumbnail"))
@@ -6042,6 +6090,8 @@ pub mod volume {
 pub mod watch {
     use std::path::Path;
     use std::time::Duration;
+
+    pub use crate::inotify::why;
 
     /// Keeps the watch alive (crate::inotify); drop to stop.
     pub struct DirWatch(#[allow(dead_code)] crate::inotify::Watch);

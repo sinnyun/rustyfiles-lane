@@ -3,7 +3,7 @@
 //! reports progress and relays cancellation.
 
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -100,6 +100,8 @@ struct Shared<'a> {
     /// `extract_parallel` hands `begin` references into this same slice from any worker thread.
     entry_base: usize,
     entry_len: usize,
+    /// Big files go past the file cache (see `crate::direct`).
+    direct: bool,
 }
 
 /// A progress callback that has not come back for this long is holding the work: the card was paused (issue 5267).
@@ -144,7 +146,7 @@ struct SmallFile {
 }
 
 struct OpenFile {
-    w: BufWriter<File>,
+    w: crate::direct::Out,
     target: PathBuf,
     /// The file it takes the place of once it is whole (`crate::Taken::Replace`).
     over: Option<PathBuf>,
@@ -293,18 +295,22 @@ impl rarchive::Sink for DiskSink<'_> {
             self.small = Some(SmallFile { wanted, mtime: mtime(e), mode, data: Vec::with_capacity(e.size as usize) });
             return Ok(true);
         }
-        if let Some(parent) = wanted.parent() {
-            quarantine::create_dir_all(&self.sh.mark, parent)
-                .map_err(|x| self.fail(anyhow::Error::new(x).context(crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &parent.display().to_string()))))?;
-        }
-        // Never overwrite: pick a free name; create_new closes the race window (other
-        // threads may be creating files in the same folder).
-        let mut target = next_free(&wanted);
+        let mut folder_made = false;
+        // Never overwrite: `create_new` fails when the name is taken, and only then a free one is looked for. The folder is made
+        // when it turns out to be missing. (Asking for both before every file took 0.6 of 3.8 s over 10,000 small ones.)
+        let mut target = if yields_name { next_free(&wanted) } else { wanted.clone() };
         let file = loop {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            match crate::direct::Out::create_new(&target, e.size, self.sh.direct, 1 << 20) {
                 Ok(f) => break f,
+                Err(x) if x.kind() == io::ErrorKind::NotFound && !folder_made => {
+                    folder_made = true;
+                    if let Some(parent) = wanted.parent() {
+                        quarantine::create_dir_all(&self.sh.mark, parent)
+                            .map_err(|x| self.fail(anyhow::Error::new(x).context(crate::tr::tr("Klasör oluşturulamadı: {path}").replace("{path}", &parent.display().to_string()))))?;
+                    }
+                }
                 // (every free name taken: the same one again would loop for ever, a private security report)
-                Err(x) if x.kind() == io::ErrorKind::AlreadyExists && next_free(&wanted) != target => {
+                Err(x) if crate::direct::Out::may_be_taken(&x) && next_free(&wanted) != target => {
                     target = next_free(&wanted)
                 }
                 Err(x) => {
@@ -312,13 +318,13 @@ impl rarchive::Sink for DiskSink<'_> {
                 }
             }
         };
-        let mode = quarantine::file(&self.sh.mark, &file, mode);
+        let mode = quarantine::file(&self.sh.mark, file.file(), mode);
         if target != wanted && !over {
             self.sh.stats.lock().unwrap().renamed += 1;
         }
         *self.sh.current.lock().unwrap() = name;
         let over = (over && target != wanted).then_some(wanted);
-        self.open = Some(OpenFile { w: BufWriter::with_capacity(1 << 20, file), target, over, mtime: mtime(e), mode, written: 0 });
+        self.open = Some(OpenFile { w: file, target, over, mtime: mtime(e), mode, written: 0 });
         Ok(true)
     }
 
@@ -354,17 +360,16 @@ impl rarchive::Sink for DiskSink<'_> {
         // flush + close (+ the antivirus scan) at normal priority; `file` drops before this
         let _io = IoPriority::raise();
         let target = o.target.clone();
-        let file = match o.w.into_inner() {
+        let file = match o.w.finish() {
             Ok(f) => f,
             Err(x) => {
                 let _ = std::fs::remove_file(&target);
-                return Err(self.fail(anyhow::Error::new(x.into_error()).context(crate::tr::tr("Yazılamadı: {path}").replace("{path}", &target.display().to_string()))));
+                return Err(self.fail(anyhow::Error::new(x).context(crate::tr::tr("Yazılamadı: {path}").replace("{path}", &target.display().to_string()))));
             }
         };
         crate::zone::put(&self.sh.mark, &target);
         if let Some(t) = o.mtime {
-            timeconv::set_created(&file, t);
-            let _ = file.set_modified(t);
+            timeconv::set_times(&file, t);
         }
         links::set_mode(&file, o.mode);
         drop(file);
@@ -434,6 +439,7 @@ mod hold_tests {
             collision: Default::default(),
             entry_base: 0,
             entry_len: 0,
+            direct: false,
             reporting: Default::default(),
             born: Instant::now() - Duration::from_secs(10),
             links: Default::default(),
@@ -552,6 +558,7 @@ pub(crate) fn extract(
         collision: collision.clone(),
         entry_base: a.entries().as_ptr() as usize,
         entry_len: a.entries().len(),
+        direct: crate::direct::wanted(dest),
     };
     let report = |progress: &mut dyn FnMut(Progress), sh: &Shared| {
         let current = sh.current.lock().unwrap().clone();
@@ -560,7 +567,7 @@ pub(crate) fn extract(
         sh.reporting.store(0, Ordering::Relaxed);
     };
     // a solid archive decodes on one thread, which would also create every file, one by one
-    let pool = (a.is_solid() && small > 1).then(|| parwrite::ParWriter::new(parwrite::threads().min(small)));
+    let pool = (a.is_solid() && small > 1).then(|| parwrite::ParWriter::new(parwrite::threads().min(small), sh.direct));
     let result = std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::channel();
         let (a, sh) = (&a, &sh);

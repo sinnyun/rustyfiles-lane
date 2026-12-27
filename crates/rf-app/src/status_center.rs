@@ -1265,6 +1265,7 @@ fn transfer_inner(
 fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf) {
     let title = format!("{} {} → {}", t!("Arşivden kopyalanıyor:"), named(&sources), short(&dest));
     let route = route_of(&sources, &dest);
+    let ask = crate::archive_view::password_asker(cx);
     let (reread, noted) = reread_after();
     let on_done: OnDone = Box::new(move |_, cx: &mut App| {
         reread(cx);
@@ -1276,7 +1277,7 @@ fn copy_out_of_archive(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std
         move |t| {
             let cancel = t.cancel.clone();
             let mut prog = archive_progress(&t);
-            let real = match crate::archive_view::extract_items(&sources, &|| cancel.load(Ordering::Relaxed), &mut prog) {
+            let real = match crate::archive_view::extract_items_asking(&sources, &ask, &|| cancel.load(Ordering::Relaxed), &mut prog) {
                 Ok(r) => r,
                 Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
                 Err(e) => return Err(e),
@@ -1412,6 +1413,8 @@ fn transfer_now(
         t.set_verify(verify);
         t.limit.store(limit, Ordering::Relaxed);
         *t.names.lock().unwrap() = replay.unwrap_or_default();
+        // (asked before the move: afterwards a download is no longer in Downloads)
+        let recent = if kind == Transfer::Move { crate::places::arrivals_under(&touched) } else { Vec::new() };
         // our engine (conflicts asked in one list); Windows' engine when it is turned off
         // (a phone's folder or an FTP server on either side: only Windows' engine reaches them; so does the drag of a remote
         // client that waits for Windows' engine to tell it where its empty stand-in folder was dropped)
@@ -1436,6 +1439,10 @@ fn transfer_now(
         // what came onto this PC from elsewhere (another drive, a phone, a share) is noted for Home's recent list (issue 421)
         if comes_from_elsewhere(&sources, &top) {
             crate::places::note_arrivals(&tops);
+        } else if !recent.is_empty() {
+            // a download put away in another folder of the same drive left the list, which looks for downloads in Downloads only
+            let paths: Vec<std::path::PathBuf> = recent.iter().map(|(p, _)| p.clone()).collect();
+            crate::places::follow_moves(&recent, &rf_core::tags::moved_to(&paths, &pairs));
         }
         *landed.lock().unwrap() = tops;
         if record && !pairs.is_empty() {
@@ -1947,12 +1954,24 @@ pub fn move_pick(cx: &mut App, sources: Vec<std::path::PathBuf>) {
 
 /// Asks for `archive`'s password in a main window; `then` runs once one was entered. False when there is no window to ask in.
 pub(crate) fn ask_password_in_front(cx: &mut App, archive: std::path::PathBuf, wrong: bool, then: impl Fn(&mut App) + 'static) -> bool {
-    // The question goes to a main window. The window in front can be the right-click menu's own, which is closing: the prompt was
-    // drawn there and went with it, so no password was asked and nothing was extracted.
+    let kept = archive.clone();
+    ask_secret_in_front(cx, archive, wrong, move |pw, cx| {
+        crate::archive_view::set_password(&kept, Some(pw));
+        then(cx);
+    })
+}
+
+/// The main window a question goes to. The window in front can be the right-click menu's own, which is closing: the prompt was
+/// drawn there and went with it, so no password was asked and nothing was extracted.
+pub(crate) fn main_window_in_front(cx: &mut App) -> Option<AnyWindowHandle> {
     let main = crate::workspace::main_windows(cx);
-    let front = cx.active_window().filter(|a| main.iter().any(|m| m.window_id() == a.window_id())).or_else(|| main.first().copied());
-    let Some(w) = front else { return false };
-    w.update(cx, |_, window, cx| crate::archive_view::ask_password(archive, wrong, window, cx, then)).is_ok()
+    cx.active_window().filter(|a| main.iter().any(|m| m.window_id() == a.window_id())).or_else(|| main.first().copied())
+}
+
+/// [`ask_password_in_front`] that hands the password to `got` and keeps nothing.
+pub(crate) fn ask_secret_in_front(cx: &mut App, archive: std::path::PathBuf, wrong: bool, got: impl Fn(zeroize::Zeroizing<String>, &mut App) + 'static) -> bool {
+    let Some(w) = main_window_in_front(cx) else { return false };
+    w.update(cx, |_, window, cx| crate::archive_view::ask_secret(archive, wrong, window, cx, got)).is_ok()
 }
 
 /// Asks for the password of the last archive of `rest`, starts it, and goes on with the others.
@@ -2493,19 +2512,20 @@ pub(crate) fn copy_hook_stand_ins(sources: &[std::path::PathBuf], temp: &std::pa
         })
 }
 
-/// Items of a shell folder (a phone's) deleted for good by Windows' engine (the device has no recycle bin), then `after`.
-pub fn delete_in_shell(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl FnOnce(bool, &mut App) + 'static) {
+/// Items of a shell folder (a phone's) deleted for good by Windows' engine (the device has no recycle bin), then `after`. `what`: how
+/// the card names them (their paths end in the phone's own IDs, issue 6399).
+pub fn delete_in_shell(cx: &mut App, what: String, paths: Vec<std::path::PathBuf>, after: impl FnOnce(bool, &mut App) + 'static) {
     cx.defer(move |cx| {
         crate::workspace::release_paths(&paths, cx);
-        delete_in_shell_now(cx, paths, after);
+        delete_in_shell_now(cx, &what, paths, after);
     });
 }
 
 /// `after` is told whether the delete went well (`true`): the phone's folder then takes the items out of its list as it stands
 /// instead of reading the phone again.
-fn delete_in_shell_now(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl FnOnce(bool, &mut App) + 'static) {
-    let title = format!("{} {}", t!("Kalıcı olarak siliniyor:"), named(&paths));
-    start_with_id(cx, title, move |t| fileops::delete_tracked(&paths, true, t), Some(Box::new(move |ok, cx| after(ok, cx))));
+fn delete_in_shell_now(cx: &mut App, what: &str, paths: Vec<std::path::PathBuf>, after: impl FnOnce(bool, &mut App) + 'static) {
+    let title = format!("{} {}", t!("Kalıcı olarak siliniyor:"), short_name(what, 44));
+    start_with_id(cx, title, move |t| fileops::delete_on_device(&paths, t), Some(Box::new(move |ok, cx| after(ok, cx))));
 }
 
 pub fn delete(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool) {
@@ -2573,7 +2593,8 @@ fn delete_now(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, his
     let on_done: OnDone = Box::new(move |_, cx: &mut App| {
         reread(cx);
         crate::disk_usage::forget_deleted(cx, deleted.clone());
-        // what was deleted leaves the tags (only what is really gone: a part that failed keeps its tags)
+        // what was deleted leaves the tags and Home's recent list (only what is really gone: a part that failed stays)
+        crate::workspace::forget_deleted_recent(cx, deleted.clone());
         crate::tags::forget_deleted(cx, deleted);
         if !permanent {
             crate::workspace::reload_bins(cx);

@@ -83,6 +83,8 @@ pub struct RightIsland {
     speed: Option<net_speed::Texts>,
     /// The task that reads it, while the setting is on.
     speed_task: Option<Task<()>>,
+    /// Measured clock width in dock units for the current time/date text and active dock font.
+    clock_measure: Option<(String, String, Option<String>, f32)>,
 }
 
 /// A button held on one of the island's own buttons, from the press to the release.
@@ -177,7 +179,7 @@ impl RightIsland {
             })
             .detach();
         }
-        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), vol_rest: 0.0, tip_on: None, desktop_hold: None, ime_icons: Default::default(), speed: None, speed_task: None };
+        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), vol_rest: 0.0, tip_on: None, desktop_hold: None, ime_icons: Default::default(), speed: None, speed_task: None, clock_measure: None };
         cx.observe_global::<super::sysstate::SysState>(|_, cx| cx.notify()).detach();
         island.start_clock(cx);
         island.network_speed_changed(cx);
@@ -393,7 +395,7 @@ impl RightIsland {
     /// The island's own buttons on the screen (device px): the first one's left edge, the distance from one's left edge to the next
     /// one's, a button's width, and the glass they stand in as it is drawn now.
     fn status_geo(&self, cx: &App) -> Option<(i32, i32, i32, rf_win::dock::layout::Rect)> {
-        let glass = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, super::host::dock_edge(cx));
+        let glass = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, super::host::dock_edge(cx).upright());
         let unit = super::host::side_unit_on(self.mon, cx)?;
         let u = |v: f32| rf_win::dock::layout::px(v, unit);
         Some((glass.left + u(plan::SIDE_PAD + self.tray_extra), u(plan::BUTTON + plan::RIGHT_GAP), u(plan::BUTTON), glass))
@@ -514,6 +516,38 @@ impl RightIsland {
         cx.notify();
     }
 
+    /// Clock width in dock units: at least `plan::clock_width`, expanded when the active dock font is wider.
+    fn clock_width(&self) -> f32 {
+        let base = plan::clock_width(&self.lines);
+        self.clock_measure.as_ref().map_or(base, |(_, _, _, w)| base.max(*w))
+    }
+
+    fn sync_clock_measure(&mut self, window: &Window, cx: &App) {
+        let font = super::host::dock_font(cx);
+        if let Some((t, d, f, _)) = &self.clock_measure
+            && *t == self.lines.time
+            && *d == self.lines.date
+            && *f == font
+        {
+            return;
+        }
+        let ts = window.text_system();
+        let mut style_font = window.text_style().font();
+        style_font.features = clock_features();
+        if let Some(ref fam) = font {
+            style_font.family = fam.clone().into();
+        }
+        let measure = |s: &str, size: f32| -> f32 {
+            if s.is_empty() {
+                return 0.0;
+            }
+            let run = TextRun { len: s.len(), font: style_font.clone(), color: black(), background_color: None, underline: None, strikethrough: None };
+            f32::from(ts.layout_line(s, px(size), &[run], None).width)
+        };
+        let w = measure(&self.lines.time, plan::CLOCK_TIME_SIZE).max(measure(&self.lines.date, plan::CLOCK_DATE_SIZE)).ceil() + plan::CLOCK_PAD + 2.0;
+        self.clock_measure = Some((self.lines.time.clone(), self.lines.date.clone(), font, w));
+    }
+
     /// The width the content needs now (logical px). The primary monitor's: the symbols, the clock and the bell, and the tray strip's
     /// room; a secondary monitor's: the clock and, when there is room, the bell.
     fn wanted_width(&self, cx: &App) -> f32 {
@@ -521,21 +555,32 @@ impl RightIsland {
             let buttons = self.status_buttons(cx).len();
             let status = plan::status_block(buttons);
             // (the clock's length along the edge is its packed lines' height, never less than the horizontal block's, issue 1932)
-            let clock = plan::vertical_height(&self.lines, plan::vertical_room(super::host::side_height_on(self.mon, cx))).max(plan::CLOCK_H);
+            let clock = plan::vertical_height(&self.lines, self.clock_room(cx)).max(plan::CLOCK_H);
             return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
         }
+        let clock_w = self.clock_width();
         if self.mon.is_home() {
-            plan::right_width_with(&self.lines, &self.status_widths(cx)) + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
+            plan::SIDE_PAD + plan::status_block_of(&self.status_widths(cx)) + clock_w + plan::RIGHT_GAP + plan::BUTTON + plan::SIDE_PAD + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
         } else {
-            plan::right_width_secondary(plan::clock_width(&self.lines), self.content.bell)
+            plan::right_width_secondary(clock_w, self.content.bell)
         }
     }
 
     /// The vertical clock block's length along the edge (dock units): its packed lines' height, never less than the horizontal
     /// block's (issue 1932 — the block used to be [`plan::CLOCK_H`] whatever the lines needed, so the wrapped extra lines spilled
     /// out of it).
+    /// Stable vertical clock wrapping width: pinned to `THIN_HEIGHT` in unified thin mode so thin/full transitions never reflow mid-slide.
+    fn clock_room(&self, cx: &App) -> f32 {
+        let h = if cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_unified && s.dock_thin_when_maximized) {
+            rf_win::dock::thin::THIN_HEIGHT
+        } else {
+            super::host::side_height_on(self.mon, cx)
+        };
+        plan::vertical_room(h)
+    }
+
     fn vertical_clock_h(&self, cx: &App) -> f32 {
-        plan::vertical_height(&self.lines, plan::vertical_room(super::host::side_height_on(self.mon, cx))).max(plan::CLOCK_H)
+        plan::vertical_height(&self.lines, self.clock_room(cx)).max(plan::CLOCK_H)
     }
 
     /// The host's layout may have changed what this island holds (the bell, by the monitor's width): true when it did.
@@ -690,7 +735,7 @@ impl RightIsland {
 
     /// The boxes of the island's controls, dock units from its glass's top left corner (`empty.rs`).
     fn controls(&self, cx: &App) -> Vec<[f32; 4]> {
-        let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { plan::clock_width(&self.lines) };
+        let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { self.clock_width() };
         if self.mon.is_home() {
             let mut c = super::empty::right_controls_with(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx));
             // the "Show desktop" strip after the bell (the last box), the island's full height
@@ -750,9 +795,10 @@ impl RightIsland {
 
     /// Where one of the island's own controls is on the screen (device px), with its tip's text.
     fn own_anchor(&self, which: OwnTip, cx: &App) -> Option<super::tray_tip::Anchor> {
-        let glass = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, super::host::dock_edge(cx));
+        let edge = super::host::dock_edge(cx).upright();
+        let logical = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, edge);
         let unit = super::host::side_unit_on(self.mon, cx)?;
-        let clock_w = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { plan::clock_width(&self.lines) };
+        let clock_w = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { self.clock_width() };
         let (controls, first_button) = if self.mon.is_home() {
             let shape = super::tray_strip::shape(cx);
             let cells = shape.map_or(0, |s| s.visible + usize::from(s.chevron));
@@ -795,8 +841,7 @@ impl RightIsland {
             _ => return None,
         };
         let d = |v: f32| rf_win::dock::layout::px(v, unit);
-        let edge = super::host::dock_edge(cx);
-        let logical = rf_win::dock::layout::edge_axes(glass, edge);
+        let glass = rf_win::dock::layout::edge_axes(logical, edge);
         let down = (super::host::side_height_on(self.mon, cx) - rf_win::dock::layout::SIDE_HEIGHT) / 2.0;
         let rect = rf_win::dock::layout::edge_axes(rf_win::dock::layout::Rect::from_xywh(logical.left + d(b[0]), logical.top + d(b[1] + if super::host::vertical(cx) { down } else { 0.0 }), d(b[2]), d(b[3])), edge);
         Some(super::tray_tip::Anchor { key: which.key(), text, rect, clear_top: glass.top.min(rect.top) })
@@ -1143,6 +1188,12 @@ pub fn clock_seconds_on(cx: &App) -> bool {
     cx.try_global::<crate::settings::Settings>().is_some_and(|s| s.dock_clock_seconds)
 }
 
+/// The clock's and the date's text is drawn without kerning. Inal Sans pulls a full stop under the 7 before it by the full stop's
+/// whole width, so "27.12" read as "2712" at the date's size.
+fn clock_features() -> FontFeatures {
+    FontFeatures::new([(FontFeatureTag::expect_valid(*b"kern"), 0)])
+}
+
 /// The clock's lines as the island shows them: the time, and the date unless the setting leaves it out (`dock_clock_hide_date`;
 /// an empty date is a clock of one line).
 pub fn clock_lines(seconds: bool, cx: &App) -> ClockLines {
@@ -1412,6 +1463,7 @@ impl Render for RightIsland {
         let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
         // every length below is a dock unit (the default size's logical px) times the side islands' size factor
         let k = super::host::side_size_on(self.mon, cx);
+        self.sync_clock_measure(window, cx);
         // what the layout says this island holds at this monitor's width: the width is reported again from a task, never from inside this render
         // (also when a setting changed what it holds: the "Show desktop" strip)
         if self.sync_content(cx) || (self.wanted_width(cx) - self.reported).abs() > 0.5 {
@@ -1439,7 +1491,7 @@ impl Render for RightIsland {
         // lines as the column holds — `plan::vertical_lines` — shrunk only when one piece alone is wider than the column; the
         // block takes their height, `vertical_clock_h`)
         let (clock_h, clock_lines): (f32, Vec<gpui::AnyElement>) = if vertical {
-            let room = plan::vertical_room(super::host::side_height_on(self.mon, cx));
+            let room = self.clock_room(cx);
             let scale = plan::vertical_scale(&self.lines, room);
             let lines = plan::vertical_lines(&self.lines, room)
                 .into_iter()
@@ -1456,10 +1508,11 @@ impl Render for RightIsland {
         } else {
             (plan::CLOCK_H, vec![])
         };
+        let clock_w = self.clock_width();
         let clock = v_flex()
             .id("dock-clock")
             // (the gap after the separator that follows the buttons; without buttons there is no separator)
-            .when(!vertical, |d| d.ml(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w(px(plan::clock_width(&self.lines) * k)))
+            .when(!vertical, |d| d.ml(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w(px(clock_w * k)))
             .when(vertical, |d| d.mt(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w_full())
             .h(px(clock_h * k))
             .px(px(plan::CLOCK_PAD / 2.0 * k))
@@ -1469,11 +1522,12 @@ impl Render for RightIsland {
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .active(move |s| s.bg(pressed))
+            .font_features(clock_features())
             .children(clock_lines)
             .when(!vertical, |d| {
-                d.child(div().text_size(px(plan::CLOCK_TIME_SIZE * k)).line_height(px(plan::CLOCK_TIME_LINE * k)).child(self.lines.time.clone()))
+                d.child(div().whitespace_nowrap().text_size(px(plan::CLOCK_TIME_SIZE * k)).line_height(px(plan::CLOCK_TIME_LINE * k)).child(self.lines.time.clone()))
                     .when(!self.lines.date.is_empty(), |d| {
-                        d.child(div().text_size(px(plan::CLOCK_DATE_SIZE * k)).line_height(px(plan::CLOCK_DATE_LINE * k)).text_color(pal.text_secondary().hsla()).child(self.lines.date.clone()))
+                        d.child(div().whitespace_nowrap().text_size(px(plan::CLOCK_DATE_SIZE * k)).line_height(px(plan::CLOCK_DATE_LINE * k)).text_color(pal.text_secondary().hsla()).child(self.lines.date.clone()))
                     })
             })
             .on_hover(cx.listener(|me, on: &bool, _, cx| me.own_hover(OwnTip::Clock, *on, cx)))
@@ -1542,7 +1596,22 @@ impl Render for RightIsland {
         // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
         let snow = (grown.is_none() && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
             .then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
-        super::host::island_box(pal, fallback, k)
+        let unified_solid = super::host::unified_solid(cx);
+        let box_el = if unified_solid {
+            let r = px(rf_win::dock::layout::radius() * k);
+            div()
+                .size_full()
+                .text_size(px(13. * k))
+                .text_color(pal.text().hsla())
+                .when(fallback, |d| {
+                    d.bg(pal.fallback_fill().hsla())
+                        .when(!vertical, |d| d.rounded_r(r))
+                        .when(vertical, |d| d.rounded_b(r))
+                })
+        } else {
+            super::host::island_box(pal, fallback, k)
+        };
+        box_el
             .children(snow)
             // a right click: the island's menu for what is under the pointer (`island_menu`; Shift+Right-click always opens the full
             // glass menu; the controls are told from the glass by their boxes, `empty.rs::right_controls`, which mirror the row below

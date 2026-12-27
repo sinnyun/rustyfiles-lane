@@ -973,9 +973,14 @@ fn extension_card(info: &AddonInfo, p: &Palette, cx: &mut App) -> Option<AnyElem
         div().text_sm().text_color(p.text_secondary).child(t!("Hazırlanıyor…")).into_any_element()
     } else {
         let mut row = h_flex().gap_2();
+        // (with no browser found the folder and its path can still be had, for one that isn't known here)
+        if browsers.is_empty() {
+            let info = info.clone();
+            row = row.child(button("hd-extension-folder", p, t!("Klasörü hazırla ve yolunu kopyala"), move |_, cx| load_extension(info.clone(), None, cx)));
+        }
         for b in browsers {
             let (info, exe) = (info.clone(), b.exe);
-            row = row.child(button(SharedString::from(format!("hd-extension-{}", b.name)), p, b.name, move |_, cx| load_extension(info.clone(), exe.clone(), cx)));
+            row = row.child(button(SharedString::from(format!("hd-extension-{}", b.name)), p, b.name, move |_, cx| load_extension(info.clone(), Some(exe.clone()), cx)));
         }
         row.into_any_element()
     };
@@ -983,8 +988,8 @@ fn extension_card(info: &AddonInfo, p: &Palette, cx: &mut App) -> Option<AnyElem
 }
 
 /// A browser's button of [`extension_card`]: the folder ready (as it is when it already is this version's), its path on the
-/// clipboard, the browser open.
-fn load_extension(info: AddonInfo, exe: std::path::PathBuf, cx: &mut App) {
+/// clipboard, the browser open (when one was found).
+fn load_extension(info: AddonInfo, exe: Option<std::path::PathBuf>, cx: &mut App) {
     let key = extension_key(&info.id);
     let st = state(cx);
     st.errors.remove(&key);
@@ -1003,7 +1008,7 @@ fn load_extension(info: AddonInfo, exe: std::path::PathBuf, cx: &mut App) {
             let failed = match got {
                 Ok(dir) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(dir.to_string_lossy().into_owned()));
-                    std::process::Command::new(&exe).spawn().err().map(|e| format!("{}: {e}", exe.display()))
+                    exe.and_then(|exe| std::process::Command::new(&exe).spawn().err().map(|e| format!("{}: {e}", exe.display())))
                 }
                 Err(e) => Some(e),
             };
@@ -1333,7 +1338,7 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                 p,
                 L::Scissors,
                 t!("Ekran alıntısını hypersnip alsın"),
-                Some(t!("Win+Shift+S, kontrol merkezindeki Ekran alıntısı düğmesi ve rustyfiles --snip, rustyfiles'ın kendi alıntısı yerine hypersnip'i açar. hypersnip açılamazsa rustyfiles'ın kendi alıntısı çalışır.")),
+                Some(t!("Kontrol merkezindeki Ekran alıntısı düğmesi, rustyfiles --snip ve rustyfiles Explorer'ın yerine çalışırken Win+Shift+S, rustyfiles'ın kendi alıntısı yerine hypersnip'i açar. Explorer çalışırken Win+Shift+S Windows'undur; hypersnip'in kendi ayarlarından başka bir kısayol seçebilirsiniz.")),
                 crate::settings_view::switch("addon-hypersnip-snip", p, snip, move |_, cx| crate::settings::update(cx, |s| s.hypersnip_snip = !snip)),
             ));
             // (the same switch as the pen button on hypersnip's toolbar: its setting "Copy as soon as a region is drawn", turned around)
@@ -1350,7 +1355,7 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                 p,
                 L::Settings,
                 t!("hypersnip'in kendi ayarları"),
-                Some(t!("hypersnip'in diğer ayarları kendi penceresindedir.")),
+                Some(t!("Kısayol tuşu, kayıt klasörü ve hypersnip'in diğer ayarları kendi penceresindedir.")),
                 button("addon-hypersnip-own-settings", p, t!("Aç"), |_, cx| {
                     if let Some(exe) = addons::program("hypersnip") {
                         start_program(exe, Some("--settings"), cx);
@@ -1734,7 +1739,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
         }
         (None, Some(h)) => {
             let mut row = h_flex().gap_2().flex_wrap().items_center();
-            // a program of its own (HyperTask, RustyWallpaper): opened from here. It had no other way in (Discord, 2026-12-10: "I don't even know how
+            // a program of its own (HyperTask, RustyWallpaper, Atonacht): opened from here. It had no other way in (Discord, 2026-12-10: "I don't even know how
             // to start it"). HyperDownload is not: it runs in the background and its window is the app's Downloads page.
             let program = (id != crate::hyperdownload::ID && id != "hyperdrive").then(|| addons::program(&id)).flatten();
             let can_open = program.is_some();

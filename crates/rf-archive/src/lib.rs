@@ -60,6 +60,7 @@ mod names;
 mod timeconv;
 mod convert;
 mod collision;
+mod direct;
 mod edit;
 mod iso;
 mod links;
@@ -135,10 +136,13 @@ impl std::fmt::Display for PasswordError {
 }
 impl std::error::Error for PasswordError {}
 
+/// An operation can outlive the password cache, so its own copy must be wiped on drop too (#6264).
+pub type Password = zeroize::Zeroizing<String>;
+
 /// Options for reading ([`list_with`], [`extract_with`], [`add`], [`delete`]).
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    pub password: Option<String>,
+    pub password: Option<Password>,
     /// Extraction only: paths inside the archive to write (a folder brings everything under
     /// it); empty = everything. Zip, 7z and RAR skip the other members without decoding them
     /// where the format allows; other formats read past them.
@@ -255,7 +259,7 @@ fn only_norm(s: &str) -> String {
 impl Options {
     /// The password, `None` when absent or empty.
     fn pw(&self) -> Option<&str> {
-        self.password.as_deref().filter(|p| !p.is_empty())
+        self.password.as_deref().map(String::as_str).filter(|p| !p.is_empty())
     }
 }
 
@@ -1061,6 +1065,8 @@ struct Extractor<'a> {
     links: links::Links,
     /// Members left out by the collision choice made before extraction (issue 5103).
     collision: collision::CollisionFilter,
+    /// Big files go past the file cache (see `direct`).
+    direct: bool,
 }
 
 impl<'a> Extractor<'a> {
@@ -1089,6 +1095,7 @@ impl<'a> Extractor<'a> {
             relinked: std::collections::HashMap::new(),
             links: links::Links::default(),
             collision: collision::CollisionFilter::default(),
+            direct: direct::wanted(dest),
         }
     }
 
@@ -1166,11 +1173,13 @@ impl<'a> Extractor<'a> {
         Ok(self.stats)
     }
 
+    /// `size`: the member's size as the archive states it (`u64::MAX` when unknown).
     fn file(
         &mut self,
         rel: &Path,
         display: &str,
         r: &mut dyn Read,
+        size: u64,
         mtime: Option<SystemTime>,
         order: Option<usize>,
         mode: Option<u32>,
@@ -1199,8 +1208,8 @@ impl<'a> Extractor<'a> {
         let yields_name = self.collision.file_yields_name(rel);
         let next_free = |p: &Path| if yields_name { numbered_path(p, true) } else { unique_path(p, true) };
         let mut target = next_free(&wanted);
-        let mut file = loop {
-            match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+        let mut out = loop {
+            match direct::Out::create_new(&target, size, self.direct, CHUNK) {
                 Ok(f) => break f,
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     // (every free name taken: the same one again would loop for ever, a private security report)
@@ -1213,14 +1222,14 @@ impl<'a> Extractor<'a> {
                 Err(e) => return Err(e).with_context(|| crate::tr::tr("Dosya oluşturulamadı: {path}").replace("{path}", &target.display().to_string())),
             }
         };
-        let mode = quarantine::file(&self.mark, &file, mode);
+        let mode = quarantine::file(&self.mark, out.file(), mode);
         let over = over && target != wanted;
         if target != wanted && !over {
             self.stats.renamed += 1;
         }
         self.emit(display, true);
         let res = (|| -> Result<u64> {
-            let mut w = BufWriter::with_capacity(CHUNK, &mut file);
+            let w = &mut out;
             let mut n = 0u64;
             loop {
                 self.check_cancel()?;
@@ -1242,17 +1251,14 @@ impl<'a> Extractor<'a> {
                 }
                 self.emit(display, false);
             }
-            w.flush()?;
-            drop(w);
+            let file = out.finish().with_context(|| crate::tr::tr("Yazılamadı: {path}").replace("{path}", &target.display().to_string()))?;
             zone::put(&self.mark, &target);
             if let Some(t) = mtime {
-                timeconv::set_created(&file, t);
-                let _ = file.set_modified(t);
+                timeconv::set_times(&file, t);
             }
             links::set_mode(&file, mode);
             Ok(n)
         })();
-        drop(file);
         match res.and_then(|n| if over { put_over(&target, &wanted).map(|_| n) } else { Ok(n) }) {
             Ok(n) => {
                 self.written_all = self.written_all.saturating_add(n);
@@ -1781,7 +1787,8 @@ fn extract_zip(
             ex.dir(&rel, &name, Some(i), mode)
         } else {
             let mt = zip_mtime(f.last_modified());
-            ex.file(&rel, &name, &mut f, mt, Some(i), mode)
+            let size = f.size();
+            ex.file(&rel, &name, &mut f, size, mt, Some(i), mode)
         };
         if let Err(e) = r {
             // ZipCrypto's check byte lets 1 in 256 wrong passwords through: the CRC then fails.
@@ -1898,7 +1905,7 @@ fn extract_7z(
             } else if e.is_directory {
                 ex.dir(&rel, &e.name, order, mode)?;
             } else {
-                ex.file(&rel, &e.name, r, nt_mtime(e), order, mode)?;
+                ex.file(&rel, &e.name, r, e.size, nt_mtime(e), order, mode)?;
             }
             Ok(())
         };
@@ -1930,7 +1937,7 @@ fn extract_tar(
     let mut ex = Extractor::new(dest, total, Some(counter.clone()), progress, cancelled).only(Only::new(opts));
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter)?);
     // small files are written by a pool while the stream keeps decoding (see parwrite)
-    let pw = parwrite::ParWriter::new(parwrite::threads());
+    let pw = parwrite::ParWriter::new(parwrite::threads(), direct::wanted(dest));
     let res = (|| -> Result<()> {
         for e in ar.entries().context(crate::tr::tr("Tar okunamadı"))? {
             let mut e = e.context(crate::tr::tr("Tar girdisi okunamadı"))?;
@@ -1968,7 +1975,7 @@ fn extract_tar(
                     ex.emit(&name, false);
                     pw.submit(dest.join(ex.unlinked(&rel, false)?), data, mt, mode)?;
                 } else {
-                    ex.file(&rel, &name, &mut e, mt, None, mode)?;
+                    ex.file(&rel, &name, &mut e, size, mt, None, mode)?;
                 }
             } else if t.is_symlink() || t.is_hard_link() {
                 let Some(rel) = sanitize(&name)? else { continue };
@@ -2005,7 +2012,7 @@ fn extract_single(
     let mut s = open_stream(kind, archive, counter)?;
     let name = single_name(archive);
     let rel = sanitize(&name)?.context(crate::tr::tr("Geçersiz dosya adı"))?;
-    ex.file(&rel, &name, &mut s, meta.modified().ok(), None, None)?;
+    ex.file(&rel, &name, &mut s, u64::MAX, meta.modified().ok(), None, None)?;
     ex.emit("", true);
     Ok(ex.stats)
 }
@@ -3302,7 +3309,7 @@ mod tests {
                 volume::VolumeReader::open(&volume_set(&st.path)).unwrap().read_to_end(&mut joined).unwrap();
                 assert!(joined == fs::read(&whole).unwrap(), "{name}: the parts differ from the archive written whole");
             }
-            let o = Options { password: password.map(str::to_string), ..Default::default() };
+            let o = Options { password: password.map(|p| p.to_owned().into()), ..Default::default() };
             let dest = out.join("back");
             let es = extract_with(&st.path, &dest, &o, &mut |_| {}, &|| false).unwrap();
             assert_eq!(es.files, 4, "{name}");
@@ -3511,6 +3518,33 @@ mod tests {
         assert!(err.downcast_ref::<Cancelled>().is_some(), "{err:#}");
         assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&out);
+    }
+
+    /// The file is created without asking first (its folder, its name): what is in the way still stays as it is.
+    #[test]
+    fn names_that_are_taken_get_a_number_and_missing_folders_are_made() {
+        let d = tmp("taken");
+        let members = [("a.txt", "new a"), ("b.txt", "new b"), ("deep/er/c.txt", "new c")];
+        let arch = d.join("t.zip");
+        let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+        for (name, text) in members {
+            zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(text.as_bytes()).unwrap();
+        }
+        zw.finish().unwrap();
+        // (a solid 7z's small members are written by the pool, `parwrite`)
+        let solid = solid_7z(&d, &members.map(|(n, t)| (n.to_string(), t.as_bytes().to_vec())));
+        for (arch, out) in [(arch, d.join("zip")), (solid, d.join("7z"))] {
+            fs::create_dir_all(out.join("a.txt")).unwrap(); // a folder holds the first name
+            fs::write(out.join("b.txt"), "old b").unwrap();
+            let stats = extract(&arch, &out, &mut |_| {}, &|| false).unwrap();
+            assert_eq!(stats.renamed, 2);
+            assert!(out.join("a.txt").is_dir());
+            for (name, text) in [("a (2).txt", "new a"), ("b.txt", "old b"), ("b (2).txt", "new b"), ("deep/er/c.txt", "new c")] {
+                assert_eq!(fs::read_to_string(out.join(name)).unwrap(), text, "{name}");
+            }
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// A private security report: a folder of the archive whose name a link already holds in the destination is
@@ -3812,7 +3846,7 @@ mod tests {
             assert_eq!(stored(&arch, pw), want, "{format:?}, password {pw:?}");
             assert_eq!(last.done_bytes, last.total_bytes, "{format:?}, password {pw:?}");
             // and when they are added to an archive
-            let opts = Options { password, ..Default::default() };
+            let opts = Options { password: password.map(Into::into), ..Default::default() };
             add(&arch, &sources, "new", &opts, &mut |_| {}, &|| false).unwrap();
             let added = stored(&arch, pw).into_iter().filter_map(|m| Some((m.0.strip_prefix("new/")?.to_string(), m.1, m.2)));
             assert_eq!(added.collect::<Vec<_>>(), want, "added, {format:?}, password {pw:?}");
@@ -3921,7 +3955,7 @@ mod tests {
     }
 
     fn pw_opts(p: &str) -> Options {
-        Options { password: Some(p.to_string()), ..Default::default() }
+        Options { password: Some(p.to_owned().into()), ..Default::default() }
     }
 
     fn is_pw(e: &anyhow::Error, want: PasswordError) -> bool {
@@ -4073,7 +4107,7 @@ mod tests {
         assert_eq!(volume_set(&parts.join(format!("{split_stem}.002"))).len(), 3);
         assert!(is_supported(&first), "{first:?}");
         assert!(!is_supported(&parts.join(format!("{split_stem}.002"))));
-        let opts = Options { password: password.map(str::to_string), ..Default::default() };
+        let opts = Options { password: password.map(|p| p.to_owned().into()), ..Default::default() };
         let l = list_with(&first, &opts).unwrap();
         assert!(l.iter().any(|e| e.path.trim_end_matches('/') == "proje/sub/b.txt"), "{l:?}");
         let dest = out.join("d");
@@ -4233,7 +4267,7 @@ mod tests {
     fn rar4_encrypted_via_rarchive() {
         // made by the rars crate, checked with UnRAR (rarchive's tests/data/rar4/enc.rar)
         let arch = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rar4-enc.rar");
-        let pw = |p: &str| Options { password: Some(p.into()), ..Default::default() };
+        let pw = pw_opts;
         assert!(needs_password(&arch).unwrap());
         let e = check_password(&arch, &pw("yanlış")).unwrap_err();
         assert_eq!(e.downcast_ref::<PasswordError>(), Some(&PasswordError::Wrong), "{e:?}");
@@ -4251,7 +4285,7 @@ mod tests {
     #[test]
     fn rar_encrypted_via_rarchive() {
         let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/generated");
-        let pw = |p: &str| Options { password: Some(p.into()), ..Default::default() };
+        let pw = pw_opts;
         for name in ["enc-files.rar", "enc-solid-headers.rar"] {
             let arch = corpus.join(name);
             assert!(needs_password(&arch).unwrap(), "{name}");
@@ -4279,7 +4313,7 @@ mod tests {
         let vols = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/volumes");
         for (open, pw) in [("vol.part2.rar", None), ("vol-solid.r00", None), ("vol-enc.part3.rar", Some("parça şifresi"))] {
             let out = tmp("rarvol");
-            let opts = Options { password: pw.map(Into::into), ..Default::default() };
+            let opts = Options { password: pw.map(|p| p.to_owned().into()), ..Default::default() };
             let es = extract_with(&vols.join(open), &out, &opts, &mut |_| {}, &|| false).unwrap();
             assert_eq!(es.files, 3, "{open}");
             for f in ["gürültü.bin", "metin.txt", "küçük.txt"] {
@@ -4668,7 +4702,7 @@ mod tests {
 
     #[test]
     fn edit_encrypted_archives_keep_protection() {
-        let pw = Options { password: Some("edit-pw".into()), ..Default::default() };
+        let pw = pw_opts("edit-pw");
         for (name, format) in [("p.zip", Format::Zip), ("p.7z", Format::SevenZ)] {
             let co = CompressOptions { password: Some("edit-pw".into()), ..Default::default() };
             edit_roundtrip(name, &|arch, root| {
@@ -4683,7 +4717,7 @@ mod tests {
             let src = out.join("n.txt");
             fs::write(&src, "gizli ek").unwrap();
             let orig = fs::read(&arch).unwrap();
-            let bad = Options { password: Some("yanlis".into()), ..Default::default() };
+            let bad = pw_opts("yanlis");
             if format == Format::SevenZ {
                 let e = add(&arch, &[src.clone()], "", &bad, &mut |_| {}, &|| false).unwrap_err();
                 assert!(is_pw(&e, PasswordError::Wrong), "{e:?}");
@@ -4708,7 +4742,7 @@ mod tests {
     fn edit_unprotected_archive_stays_unprotected() {
         let root = make_tree();
         let out = tmp("editnopw");
-        let pw = Options { password: Some("x".into()), ..Default::default() };
+        let pw = pw_opts("x");
         for (name, format) in [("a.zip", Format::Zip), ("a.7z", Format::SevenZ)] {
             let arch = out.join(name);
             compress(&[root.clone()], &arch, format, 3, &mut |_| {}, &|| false).unwrap();

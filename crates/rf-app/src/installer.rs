@@ -68,9 +68,12 @@ pub fn startup() {
     let first = std::env::args().nth(1);
     // one value only: the settings are loaded properly later, with their side effects (a full parse here also delayed every forwarded launch)
     let dismissed = crate::settings::Settings::dismissed_update_only();
-    let pending = dismissed.as_ref().and_then(|_| manager()).and_then(|um| um.get_update_pending_restart()).map(|asset| asset.Version);
+    // (a beta also asks: a nightly build from before it, downloaded earlier, must not be put over it, issue 6384)
+    let asks = dismissed.is_some() || (is_beta(env!("CARGO_PKG_VERSION")) && !is_nightly(env!("CARGO_PKG_VERSION")));
+    let pending = asks.then(manager).flatten().and_then(|um| um.get_update_pending_restart()).map(|asset| asset.Version);
+    let older = pending.as_deref().is_some_and(older_than_this);
     VelopackApp::build()
-        .set_auto_apply_on_startup(applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
+        .set_auto_apply_on_startup(!older && applies_update_at_start(first.as_deref(), rf_win::package::is_packaged(), pending.as_deref(), dismissed.as_deref()))
         // (an install registers nothing new by itself: what a new install may take over is asked in its first window, `ask_first_start`)
         .on_after_install_fast_callback(|_| after_install_or_update())
         .on_after_update_fast_callback(|_| {
@@ -330,6 +333,30 @@ fn is_nightly(version: &str) -> bool {
     version.split_once('-').is_some_and(|(_, pre)| pre.starts_with("nightly"))
 }
 
+/// Whether `offered` is a nightly build from before this copy was built (or of the same day, which cannot be told apart by the
+/// version), for a copy that is not a nightly itself. Pure.
+///
+/// WHY (issue 6384): "1.3.5-nightly…" stands above "1.3.5-beta.2" in the order of versions whatever their dates are. A copy on the
+/// Nightly channel that had taken beta.2 was given the nightly build of the day before, again after every start.
+fn older_nightly(offered: &str, own: &str, built: i64) -> bool {
+    if !is_nightly(offered) || is_nightly(own) {
+        return false;
+    }
+    let Some(day) = offered.split_once("-nightly.").and_then(|(_, rest)| rest.split('.').next()?.parse::<u32>().ok()) else { return false };
+    let Some(own_day) = chrono::DateTime::from_timestamp(built, 0).and_then(|t| t.format("%Y%m%d").to_string().parse::<u32>().ok()) else { return false };
+    day <= own_day
+}
+
+/// [`older_nightly`] for this copy.
+fn older_than_this(offered: &str) -> bool {
+    env!("RUSTYFILES_BUILT").parse().is_ok_and(|built| older_nightly(offered, env!("CARGO_PKG_VERSION"), built))
+}
+
+/// The downloaded update that waits for the restart, unless it is an [`older_nightly`] left from before this version.
+fn waiting_update(um: &UpdateManager) -> Option<VelopackAsset> {
+    um.get_update_pending_restart().filter(|a| !older_than_this(&a.Version))
+}
+
 /// The two feeds of the Nightly channel as one. One that cannot be read leaves the other's releases, and only both failing is a
 /// failed check. The difference packages are left out: each is made from the release before it in its OWN repository, so a chain
 /// across the two never fits, and Velopack would download it before it turned to the full package. Pure.
@@ -356,7 +383,7 @@ impl UpdateSource for ChannelSource {
             Some(nightly) => nightly_feed(releases, nightly.get_release_feed(channel, app, staged_user_id))?,
             None => releases?,
         };
-        feed.Assets.retain(|a| self.channel.accepts(&a.Version));
+        feed.Assets.retain(|a| self.channel.accepts(&a.Version) && !older_than_this(&a.Version));
         Ok(feed)
     }
     fn download_release_entry(&self, asset: &VelopackAsset, local_file: &Path, progress_sender: Option<std::sync::mpsc::Sender<i16>>) -> Result<(), velopack::Error> {
@@ -566,7 +593,7 @@ fn check_with(download: bool, quiet: bool) {
     // taking it now makes the one restart land on the newest version (the user, 2026-12-08: a copy found an update and could not look
     // again, and one several releases behind should come up to the newest in one update). Without anything newer, or when the feed
     // cannot be reached, the waiting update stays as it was.
-    let waiting = um.get_update_pending_restart();
+    let waiting = waiting_update(&um);
     let keep_waiting = |why: &str| match &waiting {
         Some(ready) => {
             log::info!("update: {why}; {} still waits for the restart", ready.Version);
@@ -764,7 +791,7 @@ pub fn restart_to_update() {
     crate::dock::control::stop_for_update();
     let asset = match pending {
         Some(info) => info.TargetFullRelease.clone(),
-        None => match um.get_update_pending_restart() {
+        None => match waiting_update(&um) {
             Some(asset) => asset,
             None => return,
         },
@@ -1323,7 +1350,7 @@ mod waiting_tests {
 
     #[test]
     fn the_nightly_channel_reads_both_feeds_and_takes_full_packages_only() {
-        use super::{VelopackAsset, VelopackAssetFeed, is_nightly, nightly_feed};
+        use super::{VelopackAsset, VelopackAssetFeed, is_nightly, nightly_feed, older_nightly};
         let feed = |v: &[(&str, &str)]| {
             let assets = v.iter().map(|(version, kind)| VelopackAsset { Version: version.to_string(), Type: kind.to_string(), ..Default::default() }).collect();
             Ok::<_, String>(VelopackAssetFeed { Assets: assets })
@@ -1338,6 +1365,13 @@ mod waiting_tests {
         // a nightly is newer than the betas of its version and older than the version itself
         assert!(newer_than_waiting("1.3.5-nightly.20261227.gabc1234", "1.3.5-beta.2"));
         assert!(newer_than_waiting("1.3.5", "1.3.5-nightly.20261227.gabc1234"));
+        // issue 6384: a nightly from before a beta was built is not an update of it, although its version stands higher
+        let built = 1_798_292_700; // 2026-12-26 13:45 UTC
+        assert!(older_nightly("1.3.5-nightly.20261225.g71619f2", "1.3.5-beta.2", built));
+        assert!(older_nightly("1.3.5-nightly.20261226.gabc1234", "1.3.5-beta.2", built), "the same day: the next one is surely newer");
+        assert!(!older_nightly("1.3.5-nightly.20261227.gabc1234", "1.3.5-beta.2", built));
+        assert!(!older_nightly("1.3.5-nightly.20261225.g71619f2", "1.3.5-nightly.20261224.gabc1234", built), "among nightlies the version's own day counts");
+        assert!(!older_nightly("1.3.5-beta.3", "1.3.5-beta.2", built) && !older_nightly("1.3.5", "1.3.5-beta.2", built));
         assert!(is_nightly("1.3.5-nightly.20261227.gabc1234") && !is_nightly("1.3.5-beta.2") && !is_nightly("1.3.5"));
     }
 
