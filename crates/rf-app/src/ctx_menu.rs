@@ -119,6 +119,12 @@ const DEFERRED_KEYS: [&str; rf_win::ctxmenu::MAX_DEFERRED] = ["shell-later-0", "
 const PREPARE_AFTER: std::time::Duration = std::time::Duration::from_millis(350);
 /// How long a prepared menu is used for a right click; older, it is built again.
 const PREPARED_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+/// When a prepared menu is built anew for a pointer that still rests there: before it is too old, so that a right click after a long
+/// rest finds one as well (issue 6605).
+const RENEW_AFTER: std::time::Duration = std::time::Duration::from_secs(25);
+const _: () = assert!(RENEW_AFTER.as_secs() < PREPARED_FOR.as_secs());
+/// How often that is done for one rest (five minutes): a pointer left on a file does not keep the shell's extensions busy for hours.
+const RENEWALS: u8 = 12;
 
 /// The kinds of menu whose "Show more options" had something the last time it was filled (see [`more_kind`]).
 static MORE_SEEN: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
@@ -320,6 +326,9 @@ impl FolderView {
         } else {
             fluent_menu::show_context(menu, pos, window, cx)
         };
+        if !background {
+            self.prepare_again_after(&menu_view, items.clone(), cx);
+        }
         // The user's own programs for the first selected file's type (Settings > File types): read with their icons
         // on the Open with task below, never on the UI thread (a registry read here would stall the click).
         let send_to = !background && send_to_fits(&items, cx);
@@ -517,11 +526,54 @@ impl FolderView {
         if items.is_empty() || self.menu_dir(&items).is_none() {
             return;
         }
-        if self.prepared_menu.as_ref().is_some_and(|p| p.key == items && p.at.elapsed() < PREPARED_FOR) {
+        if self.prepared_menu.as_ref().is_some_and(|p| p.key == items && p.at.elapsed() < RENEW_AFTER) {
             return;
         }
+        self.prepare_menu(items, RENEWALS, cx);
+    }
+
+    /// Builds the menu of `items` ahead, and builds it anew up to `renewals` times while the pointer rests and nothing used it.
+    fn prepare_menu(&mut self, items: Vec<PathBuf>, renewals: u8, cx: &mut Context<Self>) {
         let job = start_menu_job(ShellTarget::Items(items.clone()), items.clone(), false);
-        self.prepared_menu = Some(PreparedMenu { key: items, at: std::time::Instant::now(), job });
+        let at = std::time::Instant::now();
+        self.prepared_menu = Some(PreparedMenu { key: items.clone(), at, job });
+        if renewals == 0 {
+            return;
+        }
+        let serial = self.prefetch_serial;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RENEW_AFTER).await;
+            let _ = this.update(cx, |v, cx| {
+                let unused = v.prepared_menu.as_ref().is_some_and(|p| p.at == at);
+                if unused && v.prefetch_serial == serial && !fluent_menu::is_open(cx) && !v.native_menu && v.renaming.is_none() {
+                    v.prepare_menu(items, renewals - 1, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The menu `menu` of `items` took the prepared one with it. When it closes and the pointer is still where it was, the next one
+    /// is prepared: no hover comes for a pointer that did not move, and a second right click there waited for the shell (issue 6605).
+    fn prepare_again_after(&mut self, menu: &Entity<fluent_menu::MenuView>, items: Vec<PathBuf>, cx: &mut Context<Self>) {
+        // (where the pointer's place is not known, `cursor` says the same always)
+        if !cfg!(windows) || !cx.global::<crate::settings::Settings>().menu.prepare_on_hover {
+            return;
+        }
+        let at = cursor();
+        cx.observe_release(menu, move |v, _, cx| {
+            // (a command of the menu may have renamed the item, or taken it away)
+            let same = cursor() == at && v.selection_paths() == items;
+            if same && v.prepared_menu.is_none() && !fluent_menu::is_open(cx) && !v.native_menu && v.renaming.is_none() {
+                v.prepare_menu(items.clone(), RENEWALS, cx);
+            }
+        })
+        .detach();
+    }
+
+    /// Whether this is a server's list of shares (`\\server`), which is no folder: nothing can be made in it or pasted into it.
+    pub(crate) fn lists_shares(&self) -> bool {
+        self.location().path().is_some_and(|p| rf_win::network::server_root(p).is_some())
     }
 
     fn quick_clipboard(&self, me: &Me, with_items: bool) -> Vec<Quick> {
@@ -531,25 +583,29 @@ impl FolderView {
         }
         let paste_ok = crate::ops::cloud_clipboard() || rf_win::clipboard::can_paste();
         if !with_items {
+            let paste_ok = paste_ok && !self.lists_shares();
             return vec![
-                Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), paste_ok, act(me, |v, w, cx| v.paste(w, cx))).key('p'),
-                Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.folder_properties(cx))).key('r'),
+                Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), paste_ok, act(me, |v, w, cx| v.paste(w, cx))).keys("Ctrl+V").key('p'),
+                Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.folder_properties(cx))).keys("Alt+Enter").key('r'),
             ];
         }
+        // (the shares of a server, as a drive in the sidebar's menu: Windows offers none of these for them either)
+        let root = crate::status_center::has_root(&self.selection_paths());
         let mut quick = vec![
-            Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))).key('t'),
-            Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))).key('c'),
+            Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), !root, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))).keys("Ctrl+X").key('t'),
+            Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))).keys("Ctrl+C").key('c'),
             Quick::new(
                 L::ClipboardPaste,
                 t!("Yapıştır  (Ctrl+V)"),
                 paste_ok,
                 act(me, |v, w, cx| if v.selected_is_single_dir() { v.paste_into_selected(w, cx) } else { v.paste(w, cx) }),
             )
+            .keys("Ctrl+V")
             .key('p'),
-            Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), true, act(me, |v, w, cx| v.rename_selection(w, cx))).key('m'),
+            Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), !root, act(me, |v, w, cx| v.rename_selection(w, cx))).keys("F2").key('m'),
             Quick::new(L::Share2, t!("Paylaş"), true, act(me, |v, w, cx| v.share(w, cx))),
-            Quick::new(L::Trash, t!("Sil  (Del)"), true, act(me, |v, w, cx| v.delete_selected(w.modifiers().shift, w, cx))).key('d'),
-            Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.properties(cx))).key('r'),
+            Quick::new(L::Trash, t!("Sil  (Del)"), !root, act(me, |v, w, cx| v.delete_selected(w.modifiers().shift, w, cx))).keys("Del").key('d'),
+            Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.properties(cx))).keys("Alt+Enter").key('r'),
         ];
         // (Share is Windows' share sheet: Linux has none, and the button did nothing there)
         if cfg!(target_os = "linux") {
@@ -728,7 +784,7 @@ impl FolderView {
             let held = items.to_vec();
             v.push(Item::action(t!("Kullanan programlar"), icon(L::Lock), act(me, move |v, w, cx| v.show_lockers(held.clone(), w, cx))));
             // past the Recycle Bin, as Shift+Delete (issue 458: it was only the shortcut)
-            v.push(Item::action(t!("Kalıcı olarak sil"), icon(L::TrashOff), act(me, |v, w, cx| v.delete_selected(true, w, cx))).hint(crate::keymap_editor::menu_keys("Shift+Del", cx)));
+            v.push(Item::action(t!("Kalıcı olarak sil"), icon(L::TrashOff), act(me, |v, w, cx| v.delete_selected(true, w, cx))).hint(crate::keymap_editor::menu_keys("Shift+Del", cx)).enabled(!crate::status_center::has_root(items)));
         }
         if full && mp.create_shortcut && !in_archive {
             let link_items = items.to_vec();
@@ -1043,9 +1099,13 @@ impl FolderView {
             v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint(crate::keymap_editor::menu_keys("Alt+Enter", cx)));
         }
         let mut quick = self.quick_clipboard(me, true);
-        if explorer_theme {
-            quick.retain(|q| !matches!(q.icon, L::ClipboardPaste | L::Wrench));
-        }
+        // The Properties switch in Settings (issue 5140): the Explorer look has a row for it, the default look the wrench of the
+        // quick bar, which stayed there with the switch off.
+        quick.retain(|q| match q.icon {
+            L::Wrench => !explorer_theme && mp.properties,
+            L::ClipboardPaste => !explorer_theme,
+            _ => true,
+        });
         if in_archive {
             // (Windows' share sheet needs real files)
             quick.retain(|q| q.icon != L::Share2);
@@ -1121,15 +1181,18 @@ impl FolderView {
         if redo.is_some() {
             v.push(Item::action(redo_text(redo), icon(L::Redo2), |_, cx| crate::undo::redo(cx)).hint(crate::keymap_editor::menu_keys("Ctrl+Y", cx)));
         }
-        let fallback = Rc::new(own_new_items(me));
-        v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Yeni").into(), icon: icon(L::CirclePlus), items: Sub::Pending { key: "new", fallback: Some(fallback) }, click: None });
+        let shares = self.lists_shares();
+        if !shares {
+            let fallback = Rc::new(own_new_items(me));
+            v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Yeni").into(), icon: icon(L::CirclePlus), items: Sub::Pending { key: "new", fallback: Some(fallback) }, click: None });
+        }
         // (the archive's top level is the archive FILE, which exists: only a real folder is not inside one, issue 447)
         let in_archive = crate::archive_view::split(dir).is_some() && !dir.is_dir();
-        if !in_archive {
+        if !in_archive && !shares {
             v.push(Item::action(t!("Kısayol yapıştır"), icon(L::ClipboardPaste), act(me, |v, w, cx| v.paste_shortcuts(w, cx))).enabled(rf_win::clipboard::has_files()));
         }
         // HyperDownload installed: a link downloaded into this folder (it was only in the command palette)
-        if !in_archive && !rf_win::ftp::is_remote(dir) && crate::addons::installed(crate::hyperdownload::ID).is_some() {
+        if !in_archive && !shares && !rf_win::ftp::is_remote(dir) && crate::addons::installed(crate::hyperdownload::ID).is_some() {
             v.push(Item::action(t!("Bağlantıdan indir…"), icon(L::Download), act(me, |v, w, cx| v.download_from_link(w, cx))));
         }
         // the other pane to this folder (issue 2881); a folder's own menu has "Open in other pane" for the folder clicked
@@ -1146,7 +1209,7 @@ impl FolderView {
             v.push(Item::action(t!("Yolu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))));
             if mp.copy_name {
                 let folder = dir.to_path_buf();
-                v.push(Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), move |_, cx| crate::ops::copy_folder_name(&folder, cx)));
+                v.push(Item::action(t!("Adı kopyala"), icon(L::TextCursorInput), move |_, cx| crate::ops::copy_folder_name(&folder, cx)));
             }
         }
         #[cfg(windows)]
@@ -1155,7 +1218,7 @@ impl FolderView {
         {
             v.push(bridge_row(me, exe, folder.clone()));
         }
-        if mp.disk_usage && !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_remote(dir) {
+        if mp.disk_usage && !shares && !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_remote(dir) {
             let d = dir.to_path_buf();
             v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
@@ -1187,7 +1250,7 @@ impl FolderView {
             v.push(Item::action(t!("Klasörü düzenle"), icon(L::WandSparkles), move |w, cx| crate::organizer::organize_folder(d.clone(), w, cx)));
         }
         // Git (Files: initialize / clone from the folder background)
-        if !self.is_search() && !crate::archive_view::is_browsable_path(dir) && mp.git_menu {
+        if !self.is_search() && !shares && !crate::archive_view::is_browsable_path(dir) && mp.git_menu {
             let mut git_items = Vec::new();
             // (inside a repository there is nothing to start and nothing to clone into: issue 1923 found "Clone repository" offered
             // in a folder that is already one; the submenu then only shows when it has something to offer)
@@ -1204,7 +1267,10 @@ impl FolderView {
         v.push(Item::Separator);
         v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
         own_access_keys(&mut v);
-        Menu { quick: self.quick_clipboard(me, false), items: v }
+        let mut quick = self.quick_clipboard(me, false);
+        // (the same Properties switch as in the menu of an item, issue 5140)
+        quick.retain(|q| q.icon != L::Wrench || mp.properties);
+        Menu { quick, items: v }
     }
 
     /// F2 from the menu: bulk rename for several items, inline for one.
@@ -3273,7 +3339,7 @@ fn tidy(items: Vec<ShellItem>) -> Vec<ShellItem> {
 /// The item's own names, which programs write into their commands, as the file list's menu takes them out (`variable_names`).
 pub(crate) fn names_of_target(target: &ShellTarget) -> Vec<String> {
     match target {
-        ShellTarget::One(p) | ShellTarget::Background(p) => variable_names(std::slice::from_ref(p), p.parent().unwrap_or(p)),
+        ShellTarget::One(p) | ShellTarget::Background(p) | ShellTarget::Desktop(p) => variable_names(std::slice::from_ref(p), p.parent().unwrap_or(p)),
         ShellTarget::Items(list) => variable_names(list, list.first().and_then(|p| p.parent()).unwrap_or(std::path::Path::new(""))),
     }
 }
@@ -3435,7 +3501,7 @@ impl FolderView {
         let me = cx.entity().downgrade();
         let mut menu = Menu::default();
         if !background {
-            menu.quick.push(Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))));
+            menu.quick.push(Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(&me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))).keys("Ctrl+C"));
             // a computer of the Linux Network view: the rows a folder has for opening elsewhere (no shell adds them there)
             #[cfg(target_os = "linux")]
             if let Some(uri) = self.selected_network_place() {

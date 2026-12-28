@@ -118,6 +118,10 @@ struct Ui {
     /// The settings the search last folded ([`ranked_kept`]): kept while the pages give the same settings in the same language, so
     /// that a redraw while results are shown (a hover, a refresh) only compares the query with them.
     searched: Option<Searched>,
+    /// Cached result of [`collect`] keyed by `(lang, settings::changes(), addons::CHANGES)` so search/filter renders avoid
+    /// rebuilding all settings pages on every hover, scroll, or keystroke.
+    /// Kept for [`COLLECTED_FOR`] at most: a few rows come from elsewhere (the terminal's profiles, the key bindings).
+    collected_cache: Option<((Lang, u64, u64), std::time::Instant, Vec<Found>)>,
     /// The title of the row a `--settings=…#id` link named ([`open_link`]), marked at the next draw: the mark needs the window, which
     /// the link, coming from another process or the command line, does not have.
     link: Option<String>,
@@ -156,6 +160,12 @@ fn search_box_places(strip: bool, sub: Option<Sub>) -> (bool, bool) {
     (!strip, strip && sub == Some(Sub::Overview))
 }
 
+/// Whether the search box is drawn anywhere on this page: in a narrow pane only the Overview has it.
+fn search_box_shown(strip: bool, sub: Option<Sub>) -> bool {
+    let (in_nav, in_page) = search_box_places(strip, sub);
+    in_nav || in_page
+}
+
 /// Whether the list of pages is drawn as a strip of icons: the pane is narrow, and the full list (248 px) would leave the settings
 /// themselves a column too thin to read (the user's pictures: the app's sidebar and this list took 464 px of a 736 px window, and the
 /// settings had 200). A pane that has not been measured yet gets the full list.
@@ -169,7 +179,7 @@ fn ui(cx: &mut App) -> &mut Ui {
         let last = cx.try_global::<Settings>().map(|s| s.settings_page.clone()).unwrap_or_default();
         let at = nav::place_from_arg(&last).place.filter(|p| p.sub.is_some_and(nav::on_this_system)).unwrap_or(Place::sub(Sub::Overview));
         let focus_search = at.sub == Some(Sub::Overview);
-        cx.set_global(Ui { at, trail: Vec::new(), query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, link: None, focus_search, filter: None, filter_page: None, open_cats: HashSet::from([at.cat]) });
+        cx.set_global(Ui { at, trail: Vec::new(), query_now: String::new(), result_for: None, open: HashSet::new(), opened_by_switch: HashSet::new(), search: None, shortcut_box: None, shortcut_filter: ShortcutFilter::default(), hg_focus: Vec::new(), pane_w: 0.0, searched: None, collected_cache: None, link: None, focus_search, filter: None, filter_page: None, open_cats: HashSet::from([at.cat]) });
     }
     cx.global_mut::<Ui>()
 }
@@ -208,6 +218,8 @@ thread_local! {
     /// How many settings were picked from the search so far (names each pick's pulse).
     static FIND_PICKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static PAGE_SCROLL: std::cell::RefCell<Option<ScrollHandle>> = const { std::cell::RefCell::new(None) };
+    /// The window whose list of pages goes to its top at the next draw: the search box stands there ([`focus_search`]).
+    static NAV_TO_TOP: std::cell::Cell<Option<WindowId>> = const { std::cell::Cell::new(None) };
     /// Last painted scroll offset of the Settings page, to dismiss an open dropdown popup when the page scrolls.
     static SETTINGS_SCROLL_Y: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
 }
@@ -620,10 +632,10 @@ fn no_results(p: &Palette, s: &Settings, all: &[Found], query: &str) -> Vec<AnyE
                         h_flex()
                             .min_h(px(44.))
                             .px_4()
+                            .py_2()
                             .gap_4()
                             .items_center()
-                            .child(div().flex_1().min_w_0().whitespace_normal().text_sm().child(crate::settings_keys::title_now(&all[i].title, s)))
-                            .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(path_text(all[i].sub))),
+                            .child(words_and_place(p, div().whitespace_normal().text_sm().child(crate::settings_keys::title_now(&all[i].title, s)), all[i].sub)),
                     )
                     .into_any_element(),
             );
@@ -651,6 +663,27 @@ fn no_results(p: &Palette, s: &Settings, all: &[Found], query: &str) -> Vec<AnyE
         }
     }
     rows
+}
+
+/// Cached [`collect`]: rebuilds all settings pages only when the language, settings, or installed add-ons changed.
+fn collect_cached(p: &Palette, s: &Settings, cx: &mut App) -> Vec<Found> {
+    let key = (crate::i18n::active(), crate::settings::changes(), crate::addons::CHANGES.load(std::sync::atomic::Ordering::Relaxed));
+    if let Some((cached_key, at, cached)) = &ui(cx).collected_cache
+        && *cached_key == key
+        && at.elapsed() < COLLECTED_FOR
+    {
+        return cached.clone();
+    }
+    let all = collect(p, s, cx);
+    ui(cx).collected_cache = Some((key, std::time::Instant::now(), all.clone()));
+    all
+}
+
+const COLLECTED_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Something a page looked up in the background arrived (which add-ons are installed): the search lists the rows again.
+pub(crate) fn pages_changed(cx: &mut App) {
+    ui(cx).collected_cache = None;
 }
 
 /// Every setting of every page: the pages are built once with the builders noting their texts.
@@ -768,6 +801,7 @@ fn build_page(page: Page, p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyEle
         Page::General => general(p, s, cx),
         Page::Appearance => appearance(p, s, cx),
         Page::Dock => {
+            let s = &*crate::dock_page::as_the_dock_is(s);
             let size = crate::dock::size_slider::control(p, s, cx);
             let side = crate::dock::side_card::card(p, s, cx);
             let opacity = crate::dock_page::opacity_slider(p, s, cx);
@@ -1035,6 +1069,47 @@ fn show_results(cx: &mut App) {
             scroll.set_offset(Point::default());
         }
     });
+}
+
+/// The search key (Ctrl+F) in Settings: its own search box takes the keyboard, not the toolbar's, which looks for files (issue 6634).
+/// What is in the box is selected, so that typing replaces it. A page without the box (a narrow pane) gives way to the Overview,
+/// which draws it; Back returns to that page while the box is empty.
+pub(crate) fn focus_search(window: &mut Window, cx: &mut App) {
+    let strip = nav_is_strip(ui(cx).pane_w);
+    if !search_box_shown(strip, ui(cx).at.sub) {
+        open_place(Place::sub(Sub::Overview), cx);
+    }
+    // (a result was picked: its results again, as with a click into the box. The box tells of its focus only in the window it was made in)
+    if ui(cx).result_for.is_some() {
+        show_results(cx);
+    }
+    // (the box scrolls with what it stands in: scrolled away, it would take the keys unseen)
+    if strip {
+        PAGE_SCROLL.with(|s| {
+            if let Some(scroll) = s.borrow().as_ref() {
+                scroll.set_offset(Point::default());
+            }
+        });
+    } else {
+        NAV_TO_TOP.with(|w| w.set(Some(window.window_handle().window_id())));
+    }
+    match ui(cx).search.clone() {
+        Some(search) => search.update(cx, |st, cx| {
+            st.focus(window, cx);
+            st.select_all(window, cx);
+        }),
+        // (Settings was not drawn yet: at its first draw)
+        None => ui(cx).focus_search = true,
+    }
+    window.refresh();
+}
+
+/// Whether the search box still has this window's keyboard though the place shown does not draw it: Back left its page, or the window
+/// became too narrow for it. No shortcut would work until a click, so the workspace takes the keyboard back.
+pub(crate) fn search_box_gone(shown: &rf_core::Location, window: &Window, cx: &App) -> bool {
+    let Some(u) = cx.try_global::<Ui>() else { return false };
+    let drawn = matches!(shown, rf_core::Location::Settings) && search_box_shown(nav_is_strip(u.pane_w), u.at.sub);
+    !drawn && u.search.as_ref().is_some_and(|s| s.focus_handle(cx).is_focused(window))
 }
 
 /// Whether what happened in the search box asks for the results again: Enter, or the box being clicked into (typing does it already:
@@ -1322,6 +1397,23 @@ pub(crate) const WORDS_MIN: f32 = 120.0;
 /// the row is too narrow for both (the row is a wrapping one). It is never wider than the row.
 pub(crate) fn beside(control: AnyElement) -> Div {
     h_flex().flex_shrink_0().max_w_full().ml_auto().child(control)
+}
+
+/// The words of a row that leads to another page, and where that page is: the place stands at the right end, and goes under the words
+/// when the row is too narrow for both.
+///
+/// WHY: the place kept its width and the words were what gave way, so in a narrow window a title stood letter under letter, as the
+/// cards' titles did ([`WORDS_MIN`]). The place is never wider than the row: in some languages it alone is longer than that.
+fn words_and_place(p: &Palette, words: Div, to: Sub) -> Div {
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .flex_wrap()
+        .gap_x_4()
+        .gap_y(space::XXS)
+        .items_center()
+        .child(words.flex_1().min_w(px(WORDS_MIN)))
+        .child(div().flex_shrink_0().max_w_full().text_xs().text_color(p.text_secondary).child(path_text(to)))
 }
 
 pub(crate) fn card_body(p: &Palette, icon: L, title: SharedString, desc: Option<SharedString>, control: Option<AnyElement>) -> Div {
@@ -1954,7 +2046,7 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     // results, no "no setting matches", and no category dimmed from the first key pressed
     let searchable = crate::settings_search::is_searchable(&query);
     let results = (!page_shown && (searchable || filter.is_some())).then(|| {
-        let all = collect(p, &s, cx);
+        let all = collect_cached(p, &s, cx);
         let found = if searchable { ranked_kept(&all, &query, cx) } else { kept(&all).into_iter().enumerate().map(|(i, f)| (f, crate::settings_search::Hit::listed(i))).collect() };
         let found = match filter {
             Some(f) => {
@@ -1979,8 +2071,13 @@ pub fn render(p: &Palette, window: &mut Window, cx: &mut App, lens_owner: bool, 
     let strip = nav_is_strip(ui(cx).pane_w);
     let pane_w = ui(cx).pane_w;
     crate::settings_cards::set_page_width(if pane_w <= 0. { 0. } else { (pane_w - if strip { NAV_STRIP_W } else { NAV_W }).min(980.) });
+    let nav_scroll = window.use_keyed_state("settings-nav-scroll", cx, |_, _| ScrollHandle::new()).read(cx).clone();
+    if NAV_TO_TOP.with(|w| w.get()) == Some(window.window_handle().window_id()) {
+        NAV_TO_TOP.with(|w| w.set(None));
+        nav_scroll.set_offset(Point::default());
+    }
     // (scrolls: the 13 entries need more than the 420 px the window may be as low as)
-    let mut nav = v_flex().id("settings-nav").w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().overflow_y_scroll().px_3();
+    let mut nav = v_flex().id("settings-nav").w(px(if strip { NAV_STRIP_W } else { NAV_W })).flex_shrink_0().h_full().overflow_y_scroll().track_scroll(&nav_scroll).px_3();
     // (no gap between the rows, or the pointer moving from one to the next is over neither: each row's hit area takes half of the
     // 2 px on either side. What stands above them gives the first row's half back, so that nothing moves)
     nav = if strip { nav.pt(rems(1.1875)) } else { nav.pt_5() };
@@ -2366,8 +2463,7 @@ fn related_rows(p: &Palette, sub: Sub) -> Vec<AnyElement> {
                         .gap_4()
                         .items_center()
                         .child(Icon::new(nav::info(to).icon).size(icon::MD).text_color(p.text_secondary))
-                        .child(div().flex_1().min_w_0().text_sm().child(shown))
-                        .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(path_text(to)))
+                        .child(words_and_place(p, div().text_sm().child(shown), to))
                         .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary)),
                 )
                 .into_any_element(),
@@ -4440,6 +4536,7 @@ pub(crate) fn slider_for(spec: SliderSpec, p: &Palette, value: u8, focus: FocusH
         .rounded(px(12.))
         .border_1()
         .border_color(transparent_black())
+        .key_context(crate::actions::SLIDER_CTX)
         .track_focus(&focus)
         .focus(|s| s.border_color(p.accent))
         // (the probe records where the slider is; the mouse events do not carry the element's box)
@@ -4459,7 +4556,7 @@ pub(crate) fn slider_for(spec: SliderSpec, p: &Palette, value: u8, focus: FocusH
                 .h(px(4.))
                 .rounded_full()
                 .bg(p.pressed)
-                .child(div().h_full().rounded_full().bg(p.accent).w(relative(frac))),
+                .child(crate::rtl::from_the_left(div()).h_full().rounded_full().bg(p.accent).w(relative(frac))),
         )
         .child(
             // The thumb's lane is the slider's inner width less one thumb, and the thumb sits at a share of it. Measured from the
@@ -4499,7 +4596,7 @@ pub(crate) fn slider_for(spec: SliderSpec, p: &Palette, value: u8, focus: FocusH
                 apply_drag(slider_position_at(f32::from(e.event.position.x), f32::from(b.left()), f32::from(b.size.width), thumb_w, max), cx);
             }
         })
-        // (captured, so the arrows reach the slider before the file list's own shortcuts do)
+        // (the arrows get here only because `actions::SLIDER_CTX` keeps them from the file list's shortcuts)
         .capture_key_down({
             let get = spec.get.clone();
             let big = spec.big;
@@ -4560,7 +4657,7 @@ pub(crate) fn slider_frozen(p: &Palette, value: u8, max: u8) -> AnyElement {
                 .h(px(4.))
                 .rounded_full()
                 .bg(p.pressed)
-                .child(div().h_full().rounded_full().bg(p.text_secondary).w(relative(frac))),
+                .child(crate::rtl::from_the_left(div()).h_full().rounded_full().bg(p.text_secondary).w(relative(frac))),
         )
         .child(
             div().absolute().top(px(3.)).left_0().right(px(THUMB)).h(px(THUMB)).child(
@@ -5478,7 +5575,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v.push((ag(AppearanceGroup::Preview), card(p, L::PanelRight, t!("Önizleme paneli"), Some("Alt+P"), sw("preview", p, s.preview_open, |s, v| s.preview_open = v))));
     v.push((ag(AppearanceGroup::Preview), card(
         p,
-        L::PanelBottom,
+        if s.preview_position == rf_core::previewpane::PreviewPos::Right { L::PanelRight } else { L::PanelBottom },
         t!("Önizleme paneli yeri"),
         Some(t!("Sağda: dosya listesinin yanında. Altta: listenin altında, tüm genişlikte; yüksekliği üst kenarından sürükleyerek ayarlanır")),
         dropdown(
@@ -6653,7 +6750,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 Kid::of(sub(
                     &pp,
                     t!("Seslerin dalga biçimi"),
-                    Some(t!("Izgarada, ses dosyalarının kutucuğunda. Çalma açıkken dalga biçimi boyunca ilerleyerek seste ileri geri gidebilirsiniz.")),
+                    Some(t!("Izgarada ses dosyalarının kutucuğunda, önizleme bölmesinde oynatıcının çubuğunda. Çalma açıkken dalga biçimi boyunca ilerleyerek seste ileri geri gidebilirsiniz.")),
                     // (two switches as one choice, as the videos' play mark above)
                     dropdown(
                         "sound-waves",
@@ -6869,7 +6966,7 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     v.push(key_card(
         p,
         s,
-        L::TrashOff,
+        L::Trash,
         t!("Silinenleri Geri Dönüşüm Kutusu'na taşı"),
         Some(t!("Kapalıyken Delete de kalıcı olarak siler, Shift+Delete gibi")),
         sw("delete-to-bin", p, s.delete_to_bin, |s, v| s.delete_to_bin = v),
@@ -7729,12 +7826,24 @@ fn actions(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     // Shortcuts everywhere: the keys that work outside rustyfiles' windows (the keys whose home is another page, Alt+Space and the
     // like, are linked at its end: `settings_related`)
     part_at(v.len(), Sub::ShortcutsGlobal);
-    let clip = card(
+    // (the pins' switch does something only with the history on: its child, dimmed while it is off)
+    let clip = toggle_expander(
+        "clipboard-history",
         p,
         L::ClipboardPaste,
         t!("Win+V ile rustyfiles pano geçmişini aç"),
         Some(t!("Dosya Gezgini'nin yanında Win+V'yi yalnızca bu anahtar alır; Windows kabuğuyken “Windows tuşu rustyfiles Başlat'ını açsın” da gerekir. rustyfiles çalışırken işe yarar.")),
-        sw("clipboard-history", p, s.shell_clip_panel, |s, v| s.shell_clip_panel = v),
+        s.shell_clip_panel,
+        |s, v| s.shell_clip_panel = v,
+        || {
+            vec![Kid::of(sub(
+                p,
+                t!("Sabitlenenler yeniden başlatınca da kalsın"),
+                Some(t!("Yalnızca sabitledikleriniz, Windows hesabınız için şifrelenerek diske kaydedilir; diğer kopyalar bellekte kalır. Bu ayarı ya da pano geçmişini kapatınca dosya silinir.")),
+                sw("clipboard-keep-pins", p, s.clip_keep_pins, |s, v| s.clip_keep_pins = v),
+            ))]
+        },
+        cx,
     );
     v.push(while_running(p, "clipboard-history-background", s, clip));
     let emoji = toggle_expander(
@@ -8057,7 +8166,7 @@ fn terminal_card(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
     const KNOWN: &[(&str, &str)] = &[("pwsh.exe", "PowerShell 7"), ("powershell.exe", "Windows PowerShell"), ("cmd.exe", "cmd")];
     let wt = rf_win::shell::is_windows_terminal(&s.terminal_path);
     let inalterm = rf_win::shell::is_inalterm(&s.terminal_path);
-    let has_inalterm = crate::addons::installed(crate::ctx_menu::INALTERM).is_some();
+    let has_inalterm = crate::addons_page::installed_on_page(crate::ctx_menu::INALTERM, cx).is_some();
     let profiles = wt_profiles(cx);
     let label = if s.terminal_path.is_empty() {
         t!("Otomatik: Windows Terminal, yoksa PowerShell").to_string()
@@ -8533,7 +8642,7 @@ fn look(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     ]);
     part_at(v.len(), Sub::LookContent);
     v.extend([
-        section(p, t!("İçerik")),
+        section(p, t!("DirectLook'un gösterdikleri")),
         dl(card(
             p,
             L::Image,
@@ -9437,14 +9546,13 @@ fn privacy(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                         .gap_4()
                         .items_center()
                         .child(Icon::new(nav::info(to).icon).size(icon::MD).text_color(p.text_secondary))
-                        .child(
+                        .child(words_and_place(
+                            p,
                             v_flex()
-                                .flex_1()
-                                .min_w_0()
                                 .child(div().text_sm().whitespace_normal().child(title))
                                 .child(typography::CAPTION.apply(div()).whitespace_normal().text_color(p.text_secondary).child(state)),
-                        )
-                        .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(path_text(to)))
+                            to,
+                        ))
                         .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary)),
                 )
                 .into_any_element(),
@@ -9987,7 +10095,7 @@ fn pick_into(window: &mut Window, cx: &mut App, title: &str, target: PickTarget)
                     let table = toml::Table::try_from(&s).unwrap_or_default();
                     let text = crate::settings_transfer::export_text(&table, dialogs, &crate::settings_transfer::profile())?;
                     match crate::themes::dir().filter(|_| crate::settings_bundle::is_bundle(&path)) {
-                        Some(root) => crate::settings_bundle::write(&path, &text, &root, &crate::themes::list()),
+                        Some(root) => crate::settings_bundle::write(&path, &text, &root, &crate::themes::read_list(&root)?),
                         None => Ok(std::fs::write(&path, text).map(|_| Vec::new())?),
                     }
                 });
@@ -10152,7 +10260,8 @@ fn program_key_name(key: &str) -> &'static str {
         "ferry_enabled" | "ferry_visibility" | "ferry_auto_accept_trusted" => t!("Ferry"),
         "dock_task_manager_program" => t!("Dock'ta Görev Yöneticisi"),
         "state_api" => t!("Betikler açık klasörleri okuyabilsin"),
-        "pinned" | "startup_pages" | "new_tab_folder" | "folder_aliases" => t!("Başka bir bilgisayardaki klasörler"),
+        k if crate::settings_transfer::FOLDER_KEYS.contains(&k) => t!("Başka bir bilgisayardaki klasörler"),
+        "beta_updates" => t!("Güncelleme kanalı"),
         _ => t!("Kurulu tema"),
     }
 }
@@ -10951,6 +11060,16 @@ mod hyperglass_tests {
         }
         assert_eq!(super::search_box_places(true, Some(Sub::Overview)), (false, true), "the strip has no room: the Overview draws it");
         assert_eq!(super::search_box_places(true, Some(Sub::DockGeneral)), (false, false));
+    }
+
+    /// Issue 6634: Ctrl+F stays on the page where the search box is drawn, and opens the Overview where it is not.
+    #[test]
+    fn the_search_key_leaves_a_page_only_where_the_search_box_is_not_drawn() {
+        use crate::settings_nav::Sub;
+        for sub in [Some(Sub::Overview), Some(Sub::DockGeneral), Some(Sub::Shortcuts), None] {
+            assert!(super::search_box_shown(false, sub), "the full list has the box on every page: {sub:?}");
+            assert_eq!(super::search_box_shown(true, sub), sub == Some(Sub::Overview), "the strip of icons: {sub:?}");
+        }
     }
 
     #[test]

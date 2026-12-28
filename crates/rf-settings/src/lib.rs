@@ -2611,6 +2611,9 @@ pub struct Settings {
     pub dock_win_search: bool,
     /// Win+V and in-memory clipboard history, also beside Explorer. Off independently of Win+.
     pub shell_clip_panel: bool,
+    /// The clipboard history's pinned entries are also kept in an encrypted file, so they are there after a restart (discussion 5037).
+    /// Off by default: the history is in memory only.
+    pub clip_keep_pins: bool,
     /// The tray icons of the right island stand closer together (18 px a cell instead of 24; off). Issue 34.
     pub dock_tray_compact: bool,
     /// The tray icons in two rows at their usual size (off). Issue 34: compact was too small on a wide screen.
@@ -2641,6 +2644,9 @@ pub struct Settings {
     pub dock_hyperisland_lock_keys: bool,
     /// Do not pop up HyperIsland for song changes while a full-screen program is on that monitor, borderless included (off; issue 4747).
     pub dock_hyperisland_hide_music_fullscreen: bool,
+    /// Native thumbnail actions and Windows media controls in dock previews.
+    #[serde(default)]
+    pub dock_preview_controls: bool,
     /// A middle click on a window's card in the hover preview asks that window to close, as on Windows' taskbar (off).
     pub dock_preview_middle_close: bool,
     /// A middle click on a running app's icon in the middle island ends the app's task, as the app menu's "End task" row does,
@@ -3474,6 +3480,7 @@ impl Default for Settings {
             dock_search_hypersearch: false,
             dock_win_search: false,
             shell_clip_panel: false,
+            clip_keep_pins: false,
             dock_tray_compact: false,
             dock_tray_two_rows: false,
             dock_tray_chevron_left: false,
@@ -3486,6 +3493,7 @@ impl Default for Settings {
             dock_hyperisland: false,
             dock_hyperisland_lock_keys: false,
             dock_hyperisland_hide_music_fullscreen: false,
+            dock_preview_controls: false,
             dock_preview_middle_close: false,
             dock_middle_click_end_task: false,
             dock_middle_click_close: false,
@@ -4009,12 +4017,17 @@ impl Settings {
         Self::load_followed_with(false).map(|(s, _)| s)
     }
 
-    /// Only `dismissed_update`, for the first thing `main` does (`installer::startup`): it needs that one value, and reading it
-    /// through [`Settings::load_readonly`] cost a full parse of the file before the second launch even forwarded.
-    pub fn dismissed_update_only() -> Option<String> {
-        let text = rf_core::read_config(&path()?).ok()?;
-        let table: toml::Table = toml::from_str(text.trim_start_matches('\u{feff}')).ok()?;
-        table.get("dismissed_update")?.as_str().map(str::to_string)
+    /// Only `dismissed_update` and the update channel, for the first thing `main` does (`installer::startup`): it needs those two, and
+    /// reading them through [`Settings::load_readonly`] cost a full parse of the file before the second launch even forwarded.
+    pub fn update_choices_only() -> (Option<String>, UpdateChannel) {
+        let read = || -> Option<toml::Table> { toml::from_str(rf_core::read_config(&path()?).ok()?.trim_start_matches('\u{feff}')).ok() };
+        Self::update_choices(&read().unwrap_or_default())
+    }
+
+    /// The two in the settings file's table, under either name the channel has had.
+    pub fn update_choices(table: &toml::Table) -> (Option<String>, UpdateChannel) {
+        let channel = table.get("beta_updates").or_else(|| table.get("update_channel")).and_then(|v| v.clone().try_into().ok());
+        (table.get("dismissed_update").and_then(|v| v.as_str()).map(str::to_string), channel.unwrap_or_default())
     }
 
     /// [`Settings::load_readonly`] and the file as it was read (in the table form a save produces, before the migration): for a process
@@ -4311,11 +4324,26 @@ impl Settings {
 
     /// Writes the settings file: only what THIS process changed since it read the file, on top of what the file holds now (a change
     /// another writer made meanwhile survives, a key this build does not know survives, a process that changed nothing writes nothing).
-    /// The rule and its tests are in `merge.rs`.
+    /// The rule and its tests are in `merge.rs`. To save from a thread of its own use [`Settings::save_in_background`].
     pub fn save(&self) {
-        // One writer at a time inside this process (saves come from several threads); other processes are kept apart by the file lock.
-        static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-        let _one = LOCK.lock();
+        self.save_as(next_save());
+    }
+
+    /// [`Settings::save`] on a thread of its own, then `then` on that thread, once the file holds these settings or newer ones.
+    /// The place of this save is taken here, by the caller. Two threads started one after the other may come to the file the other way
+    /// round, and the older settings then undid the newer change in the file.
+    pub fn save_in_background(self, then: impl FnOnce(&Settings) + Send + 'static) {
+        let order = next_save();
+        std::thread::spawn(move || {
+            self.save_as(order);
+            then(&self);
+        });
+    }
+
+    fn save_as(&self, order: u64) {
+        // One writer at a time inside this process (saves come from several threads), and never an older one after a newer; other
+        // processes are kept apart by the file lock.
+        static NEWEST: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
         let Some(p) = path() else { return };
         let mine = match toml::Table::try_from(self) {
             Ok(t) => t,
@@ -4326,8 +4354,14 @@ impl Settings {
         };
         // (the baseline moves to what we hold once the save went through or needed no write; a save that did not happen keeps it, so the
         // next one carries the same changes again)
-        crate::merge::save_tracked(&BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
+        crate::merge::save_in_order(&NEWEST, order, &BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
     }
+}
+
+/// The next place in the order of this process's saves (see [`Settings::save_in_background`]).
+fn next_save() -> u64 {
+    static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 /// When 1.2.0, the first release that runs in the background by default, came out (Unix ms).

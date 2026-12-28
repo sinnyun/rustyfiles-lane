@@ -56,6 +56,11 @@ const HIDDEN_VERBS: &[&str] = &[
     "windows.share",
     "openas",
     "newfolder",
+    // (the Recycle Bin's: "Geri Dönüşüm Kutusu'nu boşalt" is ours, and stood in the menu twice)
+    "empty",
+    // (the empty desktop's own rows of ours, "Görüntü ayarları" and "Kişiselleştir")
+    "display",
+    "personalize",
     "{9f156763-7844-4dc4-b2b1-901f640f5155}",
 ];
 
@@ -243,6 +248,7 @@ impl DesktopView {
                         ShellTarget::One(p) => rf_win::ctxmenu::show_for_one(owner, p, pt, shift, &[]),
                         ShellTarget::Items(paths) => rf_win::ctxmenu::show_for_items(owner, paths, pt, shift, &[]),
                         ShellTarget::Background(dir) => rf_win::ctxmenu::show_for_background(owner, dir, pt, shift, &[]),
+                        ShellTarget::Desktop(dir) => rf_win::ctxmenu::show_for_desktop(owner, dir, pt, shift, &[], &[]),
                     };
                     if let Err(e) = &r {
                         log::warn!("desktop native item menu: {e:#}");
@@ -287,12 +293,14 @@ impl DesktopView {
             })
             .collect();
         let q = item_quick(&kinds, ctx);
-        let quick = vec![
-            Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), q.cut, act(&me, |v, _, cx| v.copy_selection(Transfer::Move, cx))),
-            Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), q.copy, act(&me, |v, _, cx| v.copy_selection(Transfer::Copy, cx))),
-            Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), q.rename, act(&me, |v, w, cx| v.begin_rename(w, cx))),
-            Quick::new(L::Trash, t!("Sil  (Del)"), q.delete, act(&me, |v, w, cx| v.delete_selection(false, w, cx))),
-        ];
+        // (a system icon such as the Recycle Bin can do none of the four: four dimmed rows would only push its own commands down)
+        let any = q.cut || q.copy || q.rename || q.delete;
+        let quick = if !any { Vec::new() } else { vec![
+            Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), q.cut, act(&me, |v, _, cx| v.copy_selection(Transfer::Move, cx))).keys("Ctrl+X"),
+            Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), q.copy, act(&me, |v, _, cx| v.copy_selection(Transfer::Copy, cx))).keys("Ctrl+C"),
+            Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), q.rename, act(&me, |v, w, cx| v.begin_rename(w, cx))).keys("F2"),
+            Quick::new(L::Trash, t!("Sil  (Del)"), q.delete, act(&me, |v, w, cx| v.delete_selection(false, w, cx))).keys("Del"),
+        ] };
         let view = fluent_menu::show_on_desktop(Menu { quick, items }, window.mouse_position(), window, cx);
 
         // the shell's own commands for the selection: one origin only (they must share a parent folder)
@@ -329,7 +337,9 @@ impl DesktopView {
             undo: undo.map(str::to_string),
             redo: redo.map(str::to_string),
             has_folder: self.backend.as_ref().and_then(|b| b.target_dir()).is_some(),
-            icons_forced_hidden: super::choices::hidden_by_settings(),
+            icons_forced_hidden: super::choices::hidden_without_the_menu(
+                self.backend.as_ref().filter(|b| !b.is_scratch()).map(|_| rf_core::desktop::virtuals::read(&rf_win::desktop::registry::SystemRegistry)),
+            ),
             slideshow: self.slideshow_running(),
             hide_refresh: !cx.global::<crate::settings::Settings>().menu.refresh,
             hide_sort: !cx.global::<crate::settings::Settings>().menu.sort,
@@ -351,7 +361,7 @@ impl DesktopView {
                 let (subs, does) = classic_subs(&ctx, &LayoutNow { size, room, sort: sort.key, descending: sort.descending, align, auto, shown });
                 let (tx, rx) = oneshot::channel();
                 rf_win::sta::run_menu(move |owner| {
-                    let r = rf_win::ctxmenu::show_for_background_with(owner, &dir, pt, shift, &extra, &subs);
+                    let r = rf_win::ctxmenu::show_for_desktop(owner, &dir, pt, shift, &extra, &subs);
                     if let Err(e) = &r {
                         log::warn!("desktop native background menu: {e:#}");
                     }
@@ -446,7 +456,7 @@ impl DesktopView {
         let view = fluent_menu::show_on_desktop(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
         let own = more_prefix(&ctx);
         match self.backend.as_ref().and_then(|b| b.target_dir()).filter(|_| !read_only) {
-            Some(dir) => self.load_shell(view.downgrade(), ShellTarget::Background(dir), true, own, cx),
+            Some(dir) => self.load_shell(view.downgrade(), ShellTarget::Desktop(dir), true, own, cx),
             None => {
                 let none = with_own(own.iter().map(|c| own_more_item(&me, c.clone())).collect(), self.shell_items_off());
                 view.update(cx, |m, cx| m.set_pending("more", none, cx));

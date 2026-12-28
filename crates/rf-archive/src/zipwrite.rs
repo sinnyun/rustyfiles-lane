@@ -406,7 +406,7 @@ pub(crate) fn write_stream(s: &mut crate::convert::Stream, part: &mut crate::Par
                 let Some(m) = s.next_member()? else { break };
                 let t = Some(m.mtime.unwrap_or_else(SystemTime::now));
                 let name = if m.is_dir { format!("{}/", m.name) } else { m.name.clone() };
-                let mut w = Written { name: name.into_bytes(), method: STORED, crc: 0, size: 0, packed: 0, offset: 0, dos: dos_time(t), unix: unix_secs(t), is_dir: m.is_dir, mode: 0 };
+                let mut w = Written { name: name.into_bytes(), method: STORED, crc: 0, size: 0, packed: 0, offset: 0, dos: dos_time(t), unix: unix_secs(t), is_dir: m.is_dir, mode: m.unix_mode() };
                 if m.is_dir {
                     q.waiting.push_back((w, None));
                 } else if m.size <= IN_MEMORY {
@@ -567,7 +567,7 @@ pub(crate) fn write_aes(items: &[Item], part: &mut crate::Part, level: u32, pass
         let r = (|| -> Result<()> {
             for (i, item) in items.iter().enumerate() {
                 if !pool.in_memory(i) {
-                    crate::zip_put(&mut zw, item, level, Some(password), ctx)?;
+                    crate::zip_put(&mut zw, item, level, Some(password.as_bytes()), ctx)?;
                     continue;
                 }
                 if (ctx.cancelled)() {
@@ -731,7 +731,7 @@ mod tests {
         let mut cx = ctx(&mut p, &c);
         let mut zw = zip::ZipWriter::new(BufWriter::new(fs::File::create(arch).unwrap()));
         for item in items {
-            crate::zip_put(&mut zw, item, level, Some(PW), &mut cx).unwrap();
+            crate::zip_put(&mut zw, item, level, Some(PW.as_bytes()), &mut cx).unwrap();
         }
         zw.finish().unwrap().flush().unwrap();
     }
