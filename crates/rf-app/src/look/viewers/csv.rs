@@ -5,7 +5,7 @@
 use gpui::*;
 use rf_ui::FluentBuilder as _;
 
-use crate::look::viewer::{Prepared, Probe, Viewer};
+use crate::look::viewer::{Loaded, Prepared, Probe, Viewer};
 
 const EXTENSIONS: &[&str] = &["csv", "tsv", "tab", "psv"];
 const ROWS_MAX: usize = 2000;
@@ -15,6 +15,15 @@ const READ_MAX: u64 = 16 << 20;
 pub struct CsvViewer {
     table: Option<std::rc::Rc<Table>>,
     error: Option<String>,
+    loaded: Option<LoadedCsv>,
+}
+
+struct LoadedCsv {
+    result: Result<Table, String>,
+}
+
+fn load_csv(path: &std::path::Path) -> LoadedCsv {
+    LoadedCsv { result: load(path).map_err(|e| e.to_string()) }
 }
 
 struct Table {
@@ -153,10 +162,19 @@ impl Viewer for CsvViewer {
     fn can_handle(&self, f: &Probe) -> bool {
         f.is_file() && EXTENSIONS.contains(&f.ext.as_str())
     }
+    fn loader(&self) -> Option<fn(&Probe) -> Loaded> {
+        Some(|f| Box::new(load_csv(&f.path)))
+    }
+    fn take_loaded(&mut self, loaded: Loaded) {
+        self.loaded = loaded.downcast::<LoadedCsv>().ok().map(|l| *l);
+    }
     fn prepare(&mut self, f: &Probe, _cx: &mut App) -> Prepared {
-        match load(&f.path) {
+        self.table = None;
+        self.error = None;
+        let loaded = self.loaded.take().unwrap_or_else(|| load_csv(&f.path));
+        match loaded.result {
             Ok(t) => self.table = Some(std::rc::Rc::new(t)),
-            Err(e) => self.error = Some(e.to_string()),
+            Err(e) => self.error = Some(e),
         }
         Prepared::new((1000.0, 700.0), super::file_name(&f.path))
     }
@@ -233,12 +251,17 @@ impl Viewer for CsvViewer {
     fn cleanup(&mut self) {
         self.table = None;
         self.error = None;
+        self.loaded = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{detect, parse, told};
+    use super::{CsvViewer, Probe, ROWS_MAX, Viewer, detect, parse, told};
+
+    fn probe(path: std::path::PathBuf) -> Probe {
+        Probe { ext: Probe::ext_of(&path), path, head: Vec::new(), is_dir: false, exists: true }
+    }
 
     #[test]
     fn separators_and_quotes() {
@@ -258,5 +281,42 @@ mod tests {
         assert_eq!(rows[2], vec!["x".to_string(), "y".to_string()]);
         let (rows, more) = parse("1\n2\n3\n4\n", ',', 2);
         assert_eq!((rows.len(), more), (2, 2));
+    }
+
+    #[test]
+    fn loader_parses_csv_with_sep_quotes_and_row_limit_and_cleanup_clears_it() {
+        let path = std::env::temp_dir().join(format!("rf-csv-load-{}.csv", std::process::id()));
+        let mut raw = String::from("sep=;\r\nad;not\r\n\"Yılmaz; Ali\";\"satır\nkırık \"\"tırnak\"\"\"\r\n");
+        for i in 0..(ROWS_MAX + 3) {
+            raw.push_str(&format!("k{i};v{i}\r\n"));
+        }
+        std::fs::write(&path, raw.as_bytes()).expect("write temp csv");
+
+        let mut viewer = CsvViewer::default();
+        let loader = viewer.loader().expect("csv viewer has a loader");
+        viewer.take_loaded(loader(&probe(path.clone())));
+        let _ = std::fs::remove_file(&path);
+
+        let table = viewer.loaded.as_ref().and_then(|l| l.result.as_ref().ok()).expect("csv loaded");
+        assert_eq!(table.rows.len(), ROWS_MAX);
+        assert_eq!(table.more, 5);
+        assert_eq!(table.rows[0], vec!["ad".to_string(), "not".to_string()]);
+        assert_eq!(table.rows[1], vec!["Yılmaz; Ali".to_string(), "satır\nkırık \"tırnak\"".to_string()]);
+        assert_eq!(table.widths.len(), 2);
+
+        viewer.cleanup();
+        assert!(viewer.loaded.is_none());
+    }
+
+    #[test]
+    fn loader_reports_io_error_for_missing_file() {
+        let missing = std::env::temp_dir().join(format!("rf-csv-missing-{}.csv", std::process::id()));
+        let mut viewer = CsvViewer::default();
+        let loader = viewer.loader().expect("csv viewer has a loader");
+        viewer.take_loaded(loader(&probe(missing)));
+
+        assert!(matches!(viewer.loaded.as_ref().map(|l| &l.result), Some(Err(_))));
+        viewer.cleanup();
+        assert!(viewer.loaded.is_none());
     }
 }

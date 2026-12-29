@@ -166,18 +166,19 @@ fn record_size(path: &Path) -> Option<u64> {
 /// Bytes in the bin folder `bin` (this user's on one drive): each `$R` item's size. A `$R` file is the item itself, so its size
 /// comes from the directory listing; only a `$R` folder's record is read (`$I`, at byte 8). On a bin of 90,000 files that was
 /// 9,000 reads instead of all 90,000 (the old way opened every `$I` record: 54 s on a slow D: here). A `$R` folder without a
-/// record is walked, and a record whose `$R` item is gone still counts, as before. `None` when the folder can't be read.
+/// record is walked. A loose `$I` describes an item that is gone (issue 3183). Its old size could fill an empty bin.
 fn held_in(bin: &Path) -> Option<u64> {
     let rd = std::fs::read_dir(bin).ok()?;
     let mut records: HashMap<String, PathBuf> = HashMap::new();
     let mut items: Vec<(String, PathBuf, bool, u64)> = Vec::new();
-    for e in rd.flatten() {
+    for e in rd {
+        let e = e.ok()?;
         let name = e.file_name();
         let name = name.to_string_lossy();
         if let Some(key) = name.strip_prefix("$I") {
             records.insert(key.to_string(), e.path());
         } else if let Some(key) = name.strip_prefix("$R") {
-            let Ok(m) = e.metadata() else { continue };
+            let m = e.metadata().ok()?;
             items.push((key.to_string(), e.path(), m.is_dir(), m.len()));
         }
     }
@@ -199,9 +200,6 @@ fn held_in(bin: &Path) -> Option<u64> {
     for dir in walked {
         total += size_of(&dir).0;
     }
-    for record in records.into_values() {
-        total += record_size(&record).unwrap_or(0);
-    }
     Some(total)
 }
 
@@ -215,10 +213,17 @@ pub fn set_cache_file(path: PathBuf) {
     let _ = CACHE_FILE.set(Some(path));
 }
 
+// Old totals include loose records and can outlive an update without the bin's time changing.
+const CACHE_HEADER: &str = "v2";
+
 fn load_cache(path: &Path) -> HashMap<String, (u128, u64)> {
     let mut map = HashMap::new();
     let Ok(text) = std::fs::read_to_string(path) else { return map };
-    for line in text.lines() {
+    let mut lines = text.lines();
+    if lines.next() != Some(CACHE_HEADER) {
+        return map;
+    }
+    for line in lines {
         let mut fields = line.split('\t');
         let (Some(key), Some(stamp), Some(bytes), None) = (fields.next(), fields.next(), fields.next(), fields.next()) else { continue };
         if let (Ok(stamp), Ok(bytes)) = (stamp.parse::<u128>(), bytes.parse::<u64>()) {
@@ -229,7 +234,7 @@ fn load_cache(path: &Path) -> HashMap<String, (u128, u64)> {
 }
 
 fn save_cache(path: &Path, map: &HashMap<String, (u128, u64)>) {
-    let mut text = String::new();
+    let mut text = format!("{CACHE_HEADER}\n");
     for (key, (stamp, bytes)) in map {
         text.push_str(&format!("{key}\t{stamp}\t{bytes}\n"));
     }
@@ -319,6 +324,9 @@ fn owned_by_user_or_system(owner: Option<&str>, user: &str) -> bool {
     matches!(owner, Some(o) if o.eq_ignore_ascii_case(user) || o == "S-1-5-18" || o == "S-1-5-32-544")
 }
 
+/// How long a delete may take before the log says where the time went.
+const SLOW: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Sends what it can of `paths` to the Recycle Bin by renaming (see the module notes) and returns the rest, for the shell's engine.
 /// Each item done is added to `tracker.results` as (original, its `$R` path), as the engine does. Nothing at all is done (all of
 /// `paths` come back) when the drive or the bin is not one this way is sure for.
@@ -354,9 +362,12 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
     // The items' sizes (a walk of every file under them, on a few threads) and what the bin already holds, from the bin's own
     // listing (a bin of tens of thousands of items made Windows' count, SHQueryRecycleBinW, take 96 s here, and every record's
     // read 54 s: what is remembered from the last time and checked against the bin folder's modified time is read at once)
+    let started = std::time::Instant::now();
     let sizes: Vec<(u64, bool)> = paths.iter().map(|p| size_of_parallel(p)).collect();
+    let sized = started.elapsed();
     let settings = crate::organize::bin_settings(Path::new(&root));
     let Some(already) = bin_held(&bin).or_else(|| bin_size(&root)) else { return all() };
+    let measured = started.elapsed();
     if !crate::organize::bin_accepts(settings, already + sizes.iter().filter(|(_, cloud)| !cloud).map(|(size, _)| size).sum::<u64>()) {
         return all();
     }
@@ -388,6 +399,19 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
         }
     }
     (tracker.on_progress)(paths.len() as u32, (paths.len() - rest.len()) as u32, None);
+    // (a delete of a few files that takes seconds: only the step says why, reported on Discord on 2026-12-29)
+    let moved = started.elapsed();
+    if moved >= SLOW {
+        log::warn!(
+            "recycle: {} item(s) took {} ms: {} ms for their sizes, {} ms for what the bin holds, {} ms to move them; {} left to Windows",
+            paths.len(),
+            moved.as_millis(),
+            sized.as_millis(),
+            (measured - sized).as_millis(),
+            (moved - measured).as_millis(),
+            rest.len()
+        );
+    }
     if rest.len() < paths.len() {
         notify_bin();
         remember_added(&bin, already, added);
@@ -509,7 +533,11 @@ mod tests {
         std::fs::write(dir.join("$RDEF456").join("inside.bin"), [0u8; 3]).unwrap();
         std::fs::write(dir.join("$IDEF456"), super::info_bytes(2500, 0, r"C:\b")).unwrap();
         std::fs::write(dir.join("$IGHI789"), super::info_bytes(300, 0, r"C:\c")).unwrap();
-        assert_eq!(super::held_in(&dir), Some(3800), "files from their $R listing, folders and loose records from their $I record");
+        assert_eq!(super::held_in(&dir), Some(3500), "only the two items still there count");
+        std::fs::create_dir(dir.join("$RJKL012")).unwrap();
+        std::fs::write(dir.join("$RJKL012").join("inside.bin"), [0u8; 17]).unwrap();
+        assert_eq!(super::held_in(&dir), Some(3517), "a folder without a record still takes space");
+        assert!(dir.join("$IGHI789").exists(), "measuring leaves loose records alone");
         let tree = dir.join("tree");
         for f in 0..5 {
             let d = tree.join(format!("part {f}"));
@@ -534,7 +562,9 @@ mod tests {
         super::save_cache(&path, &map);
         assert!(!path.with_extension("tmp").exists(), "no temporary file left behind");
         assert_eq!(super::load_cache(&path), map);
-        std::fs::write(&path, "bad line without fields\nd:\\$recycle.bin\\sid\tnotanumber\t5\n").unwrap();
+        std::fs::write(&path, "d:\\$recycle.bin\\sid\t123456789\t42\n").unwrap();
+        assert!(super::load_cache(&path).is_empty(), "recalculate totals from before the update");
+        std::fs::write(&path, format!("{}\nbad line without fields\nd:\\$recycle.bin\\sid\tnotanumber\t5\n", super::CACHE_HEADER)).unwrap();
         assert!(super::load_cache(&path).is_empty(), "bad lines are skipped");
         let _ = std::fs::remove_file(&path);
     }

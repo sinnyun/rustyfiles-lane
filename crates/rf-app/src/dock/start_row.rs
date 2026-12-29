@@ -150,7 +150,7 @@ impl StartView {
             .px(px(plan::FIELD_PAD_X * k))
             .gap(px(plan::FIELD_GAP * k))
             .items_center()
-            .rounded_full()
+            .rounded(px(rf_win::dock::layout::field_radius(h / k) * k))
             .overflow_hidden()
             .bg(pal.field_fill().hsla())
             .opacity(alpha)

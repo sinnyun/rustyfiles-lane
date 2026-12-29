@@ -244,7 +244,13 @@ impl FolderView {
         let news: Vec<String> = pairs.iter().map(|(_, n)| n.clone()).collect();
         let style = cx.global::<crate::settings::Settings>().same_name_number;
         let is_dir = |i: usize| self.entry(m.items[i].ei).is_dir();
-        if let Some(numbered) = rename::number_same_names(&news, is_dir, |n| style.text(n), |n| !olds.contains(&lower(n)) && dir.join(n).exists()) {
+        // The names there are, from the list. On a network drive the disk is not asked beside it: that is a wait for each file, on this
+        // thread (a name that came since the last listing is refused by the rename itself).
+        let listed: std::collections::HashSet<String> =
+            (0..self.entries.len() as u32).filter(|&i| self.parent_of(i).is_some_and(|d| d == dir)).map(|i| lower(&self.entry(i).name)).collect();
+        let ask_disk = !rf_win::localized::is_network(&dir);
+        let taken = |n: &str| !olds.contains(&lower(n)) && (listed.contains(&lower(n)) || (ask_disk && dir.join(n).exists()));
+        if let Some(numbered) = rename::number_same_names(&news, is_dir, |n| style.text(n), |n| taken(n)) {
             problems.clear();
             for ((old, new), n) in pairs.iter_mut().zip(numbered) {
                 *new = n;
@@ -260,7 +266,7 @@ impl FolderView {
             }
             if !seen.insert(lower(new)) {
                 problems.push(format!("{old} → {new}: {}", crate::i18n::td(&RenameError::Duplicate.to_string())));
-            } else if !olds.contains(&lower(new)) && dir.join(new).exists() {
+            } else if taken(new) {
                 problems.push(format!("{old} → {new}: {}", crate::i18n::td(&RenameError::Exists.to_string())));
             }
         }

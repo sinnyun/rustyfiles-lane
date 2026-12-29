@@ -314,8 +314,8 @@ pub struct DesktopView {
     /// The released rubber band, fading out (`None` at rest: no timer, no frames asked for).
     pub(super) band_fade: Option<BandFade>,
     pub(super) drag: Option<Drag>,
-    /// The dragged icons as last drawn: the picture, its left upper corner on the canvas and its side (see `drag_picture`).
-    pub(super) drag_icons: Vec<(Arc<RenderImage>, (i32, i32), u32)>,
+    /// The dragged icons as last drawn (see `drag_picture`).
+    pub(super) drag_icons: Vec<super::drag_picture::Shown>,
     /// Where the dragged icon would land, as the one box that glides there (`None`: no such box now).
     pub(super) landing: Option<Landing>,
     pub(super) ext_hover: Option<(i32, i32)>,
@@ -1209,7 +1209,21 @@ impl DesktopView {
 
         let image = self.icon_for(it, frame, cx);
         if let (true, Some(im)) = (ghost, &image) {
-            self.drag_icons.push((im.clone(), (bounds.rect.left + icon_x as i32, bounds.rect.top + icon_y as i32), frame.icon_px));
+            // (a one-line name may stand out on both sides, as `one_line_w` lets it)
+            let out = 2 * (tl.text_pad + tl.margin);
+            let name = super::drag_picture::Name {
+                lines: lines.as_ref().map(|l| l.lines.iter().cloned().collect()).unwrap_or_default(),
+                family: frame.family.clone(),
+                font: tl.font,
+                at: (bounds.rect.left + tl.text_pad as i32 - out as i32, bounds.rect.top + bounds.label_y as i32),
+                line: (tl.text_w() + 2 * out, tl.line_h),
+            };
+            self.drag_icons.push(super::drag_picture::Shown {
+                image: im.clone(),
+                at: (bounds.rect.left + icon_x as i32, bounds.rect.top + icon_y as i32),
+                side: frame.icon_px,
+                name,
+            });
         }
         let visual: AnyElement = match image {
             Some(im) => img(im).size(px(icon_l)).object_fit(ObjectFit::Contain).into_any_element(),
@@ -1421,7 +1435,7 @@ impl DesktopView {
         }
         let other = self.on_other_display();
         if other > 0 {
-            bar = bar.child(piece(t!("Diğer ekranda {n} öğe var").replace("{n}", &other.to_string()), p.text_secondary));
+            bar = bar.child(piece(crate::organizer::plural(other, t!("Diğer ekranda 1 öğe var"), t!("Diğer ekranda {n} öğe var")), p.text_secondary));
         }
         let n = self.sel.selected.len();
         bar.child(div().flex_1()).child(div().flex_shrink_0().child(if n > 0 { crate::i18n::items_selected(n) } else { crate::i18n::items(self.placed.len()) }))

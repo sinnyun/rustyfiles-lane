@@ -4,7 +4,7 @@
 #[cfg(target_os = "linux")]
 use crate::gpui_platform_windows;
 use crate::t;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use futures::channel::oneshot;
 use rf_ui::input::{InputEvent, InputState};
@@ -187,6 +187,42 @@ pub(crate) fn classic_extra_shown(id: u32, background: bool, mp: &crate::setting
 /// of them, or the box opens in an inactive window with no selection and no caret.
 fn classic_outcome_opens_rename(outcome: &MenuOutcome) -> bool {
     matches!(outcome, MenuOutcome::Rename | MenuOutcome::NewFolder | MenuOutcome::NewFile(_) | MenuOutcome::Custom(MENU_NEW_FOLDER | MENU_NEW_TEXT))
+}
+
+/// The name that `from` is to get when `name` was typed: `name` itself when it is free (a change of case alone is), or else the first
+/// free "name (2)", when the user says yes to it, as Explorer asks (issue 7160). The disk is asked again after each answer, since the
+/// name offered can be taken while the question is open. `None`: the item keeps the name it has.
+pub(crate) async fn settle_taken_name(from: &Path, name: String, is_dir: bool, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Option<String> {
+    let mut name = name;
+    loop {
+        let (src, wanted) = (from.to_path_buf(), name.clone());
+        let (clash, free) = cx
+            .background_spawn(async move {
+                let dst = src.with_file_name(&wanted);
+                let case_only = src.to_string_lossy().to_lowercase() == dst.to_string_lossy().to_lowercase();
+                let exists = |p: &Path| std::fs::symlink_metadata(exact(p)).is_ok();
+                if case_only || !exists(&dst) {
+                    return (false, None);
+                }
+                (true, rf_core::rename::free_name(&wanted, is_dir, |n| exists(&src.with_file_name(n))))
+            })
+            .await;
+        if !clash {
+            return Some(name);
+        }
+        let title = t!("Yeniden adlandır");
+        let Some(free) = free else {
+            let msg = format!("{name}\n\n{}", t!("Bu adda bir öğe zaten var. Başka bir ad deneyin."));
+            let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(title, msg, window, cx));
+            return None;
+        };
+        let msg = t!("“{name}” adında bir öğe zaten var.\n\nBunun yerine “{free}” adı verilsin mi?").replace("{free}", &free).replace("{name}", &name);
+        let answer = handle.update(cx, |_, window, cx| crate::prompt::ask(title, msg, window, cx)).ok()?;
+        if !answer.await.unwrap_or(false) {
+            return None;
+        }
+        name = free;
+    }
 }
 
 /// Our "in use" window, for `path` that another program holds (the shell showed its own "File In Use" / "Folder In Use"): it names
@@ -510,45 +546,46 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
 
 /// Undo of a flatten: the folders come back, every file goes back to where it was. A file
 /// that is gone, or whose old place is taken by a new one, is left alone (and reported).
-pub(crate) fn unflatten(rec: &Flattened) -> anyhow::Result<bool> {
+/// Keep only what came back. Otherwise Redo could take that new file or a folder it did not make.
+pub(crate) fn unflatten(rec: &mut Flattened) -> anyhow::Result<bool> {
     // shallowest first (create_dir_all would manage anyway; this keeps it obvious)
-    let mut dirs = rec.removed.clone();
+    let moves = std::mem::take(&mut rec.moves);
+    let mut dirs = std::mem::take(&mut rec.removed);
     dirs.sort_by_key(|d| d.components().count());
-    for d in &dirs {
-        std::fs::create_dir_all(exact(d))?;
+    for d in dirs {
+        match std::fs::create_dir(exact(&d)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && exact(&d).is_dir() => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(exact(&d))?,
+            Err(e) => return Err(e.into()),
+        }
+        rec.removed.push(d);
     }
-    let mut failed = 0usize;
-    for (old, new) in rec.moves.iter().rev() {
-        let (old, new) = (exact(old), exact(new));
-        if std::fs::symlink_metadata(&old).is_ok() || std::fs::symlink_metadata(&new).is_err() {
-            failed += 1;
+    let total = moves.len();
+    for (old, new) in moves.into_iter().rev() {
+        if std::fs::symlink_metadata(exact(&new)).is_err() {
             continue;
         }
-        if let Some(parent) = old.parent() {
+        if let Some(parent) = exact(&old).parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if std::fs::rename(new, old).is_err() {
-            failed += 1;
+        if fileops::rename_no_replace(&new, &old).is_ok() {
+            rec.moves.push((old, new));
         }
     }
+    rec.moves.reverse();
+    let failed = total - rec.moves.len();
     anyhow::ensure!(failed == 0, "{failed} {}", t!("dosya eski yerine taşınamadı"));
     Ok(true)
 }
 
 /// Redo of a flatten: the same moves again, then the same folders removed (if still empty).
-pub(crate) fn reflatten(rec: &Flattened) -> anyhow::Result<bool> {
-    let mut failed = 0usize;
-    for (old, new) in &rec.moves {
-        let (old, new) = (exact(old), exact(new));
-        if new.exists() || !old.exists() || std::fs::rename(old, new).is_err() {
-            failed += 1;
-        }
-    }
-    let mut dirs = rec.removed.clone();
-    dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-    for d in dirs {
-        let _ = std::fs::remove_dir(exact(&d));
-    }
+pub(crate) fn reflatten(rec: &mut Flattened) -> anyhow::Result<bool> {
+    let total = rec.moves.len();
+    rec.moves.retain(|(old, new)| fileops::rename_no_replace(old, new).is_ok());
+    rec.removed.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+    rec.removed.retain(|d| std::fs::remove_dir(exact(d)).is_ok());
+    let failed = total - rec.moves.len();
     anyhow::ensure!(failed == 0, "{failed} {}", t!("dosya taşınamadı"));
     Ok(true)
 }
@@ -966,7 +1003,9 @@ impl FolderView {
         });
         cx.spawn(async move |this, cx| {
             let Ok(Some((paths, _))) = rx.await else { return };
-            cx.background_spawn(async move { make_shortcuts(&paths, &dir) }).await;
+            if let Err(e) = cx.background_spawn(async move { make_shortcuts(&paths, &dir) }).await {
+                tell_new_item_failed(e, cx);
+            }
             let _ = this.update(cx, |v, cx| v.refresh(cx));
         })
         .detach();
@@ -1482,6 +1521,27 @@ impl FolderView {
         .detach();
     }
 
+    /// "mkdir name" and "touch name" typed in the search: `name` in this folder, with the folders on the way to it (`2026\May`). The
+    /// first part of it is selected, also when it was there already.
+    pub(crate) fn make_named(&mut self, name: String, folder: bool, cx: &mut Context<Self>) {
+        let Some(dir) = self.current_dir() else { return };
+        let first = Path::new(&name).components().next().map(|c| c.as_os_str().to_string_lossy().into_owned());
+        let task = cx.background_spawn(async move { make_path(&dir, Path::new(&name), folder) });
+        cx.spawn(async move |this, cx| {
+            let (made, done) = task.await;
+            if let Some(path) = made {
+                crate::undo::push(crate::undo::UndoOp::Created { path });
+            }
+            match done {
+                Ok(()) => {
+                    let _ = this.update(cx, |v, cx| v.expect_new_item(first, false, cx));
+                }
+                Err(e) => tell_new_item_failed(e, cx),
+            }
+        })
+        .detach();
+    }
+
     /// "Create folder with selection": a new folder here, the selected items moved into it,
     /// then rename the folder inline.
     pub fn folder_with_selection(&mut self, items: Vec<PathBuf>, cx: &mut Context<Self>) {
@@ -1507,9 +1567,79 @@ impl FolderView {
     }
 }
 
-/// A new folder or text file could not be made: logged, and told in the active window with Windows' reason (issue 1858: "New Folder
-/// is not working", nothing happened at all).
-fn tell_new_item_failed(e: anyhow::Error, cx: &mut AsyncApp) {
+/// [`FolderView::make_named`] in a folder no rustyfiles window shows (the desktop, an Explorer window's): whoever shows it lists the new
+/// item by itself.
+pub(crate) fn make_outside(dir: PathBuf, name: String, folder: bool, cx: &mut App) {
+    let task = cx.background_spawn(async move { make_path(&dir, Path::new(&name), folder) });
+    cx.spawn(async move |_| {
+        let (made, done) = task.await;
+        if let Some(path) = made {
+            crate::undo::push(crate::undo::UndoOp::Created { path });
+        }
+        if let Err(e) = done {
+            log::warn!("new item: {e:#}");
+            // (there may be no window of ours to say it in; the box waits for its OK)
+            let text = format!("{}: {}", t!("Yeni öğe oluşturulamadı"), crate::shellless::op_failure_text(&e));
+            std::thread::spawn(move || rf_win::single_instance::notice(t!("Yeni"), &text));
+        }
+    })
+    .detach();
+}
+
+/// Makes what is missing of `name` in `dir`, its last part a folder or an empty file. The topmost item that was made (undoing it takes the
+/// rest along), None when all of it was there; also when a later part could not be made.
+fn make_path(dir: &Path, name: &Path, folder: bool) -> (Option<PathBuf>, anyhow::Result<()>) {
+    let (mut at, mut made) = (dir.to_path_buf(), None);
+    let mut parts = name.components().peekable();
+    while let Some(part) = parts.next() {
+        let next = at.join(part);
+        if !exact(&next).exists() {
+            let part = part.as_os_str().to_string_lossy();
+            match if folder || parts.peek().is_some() { fileops::new_folder(&at, &part) } else { fileops::new_file(&at, &part) } {
+                Ok(new) => made = made.or(Some(new)),
+                Err(e) => return (made, Err(e)),
+            }
+        }
+        at = next;
+    }
+    (made, Ok(()))
+}
+
+#[cfg(test)]
+mod make_path_tests {
+    // (by name: `gpui::*` brings its own `test`)
+    use super::{Path, make_path};
+
+    #[test]
+    fn a_typed_path_is_made_with_its_folders_and_what_is_there_stays() {
+        let dir = std::env::temp_dir().join(format!("rf-make-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = Path::new("a").join("b").join("notes.md");
+        let made = |name: &Path, folder| {
+            let (made, done) = make_path(&dir, name, folder);
+            done.unwrap();
+            made
+        };
+        assert_eq!(made(&file, false), Some(dir.join("a")));
+        std::fs::write(dir.join(&file), "mine").unwrap();
+        assert_eq!(made(&file, false), None);
+        assert_eq!(std::fs::read_to_string(dir.join(&file)).unwrap(), "mine");
+        assert_eq!(made(&Path::new("a").join("c"), true), Some(dir.join("a").join("c")));
+        assert!(dir.join("a").join("c").is_dir());
+        assert!(make_path(&dir, &file.join("under a file"), true).1.is_err());
+        // what was made before the part that could not be is told, for the undo
+        #[cfg(windows)]
+        {
+            let (made, done) = make_path(&dir, &Path::new("new").join("a?b"), true);
+            assert_eq!((made, done.is_err()), (Some(dir.join("new")), true));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A new folder, text file, shortcut or pasted file could not be made: logged, and told in the active window with Windows' reason
+/// (issue 1858: "New Folder is not working", nothing happened at all).
+pub(crate) fn tell_new_item_failed(e: anyhow::Error, cx: &mut AsyncApp) {
     let text = format!("{}: {}", t!("Yeni öğe oluşturulamadı"), crate::shellless::op_failure_text(&e));
     log::warn!("new item: {e:#}");
     let _ = cx.update(|cx| {
@@ -1709,11 +1839,11 @@ impl FolderView {
         if !new_name.is_empty() && new_name != old {
             if let Some(dir) = self.parent_of(ei).map(|d| d.to_path_buf()) {
                 let from = dir.join(&old);
-                let to = dir.join(&new_name);
+                let is_dir = self.entry(ei).is_dir();
                 self.set_reselect_renamed(new_name.clone());
                 // (the row shows the new name at once, not the old one until the watcher has seen the rename)
                 self.show_renamed(&old, &new_name);
-                let confirm_rx = confirm_extension_change(&old, &new_name, self.entry(ei).is_dir(), window, cx);
+                let confirm_rx = confirm_extension_change(&old, &new_name, is_dir, window, cx);
                 quiet = confirm_rx.is_none();
                 let handle = window.window_handle();
                 let (f2, n2) = (from.clone(), new_name.clone());
@@ -1724,21 +1854,23 @@ impl FolderView {
                             return;
                         }
                     }
-                    // Another item already has that name (a case-only change is fine): say so
-                    // plainly instead of the shell's "parameter is incorrect".
-                    let (src, dst) = (f2.clone(), f2.with_file_name(&n2));
-                    let clash = cx
-                        .background_spawn(async move {
-                            let case_only = src.to_string_lossy().to_lowercase() == dst.to_string_lossy().to_lowercase();
-                            !case_only && std::fs::symlink_metadata(exact(&dst)).is_ok()
-                        })
-                        .await;
-                    if clash {
-                        let msg = format!("{}\n\n{}", n2, crate::t!("Bu adda bir öğe zaten var. Başka bir ad deneyin."));
-                        let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(crate::t!("Yeniden adlandır"), msg, window, cx));
+                    // Another item already has that name: a free one is offered, instead of the shell's "parameter is incorrect".
+                    let Some(settled) = settle_taken_name(&f2, n2.clone(), is_dir, handle, cx).await else {
                         let _ = this.update(cx, |v, cx| v.rename_failed(cx));
                         return;
+                    };
+                    let to = f2.with_file_name(&settled);
+                    if settled != n2 {
+                        let _ = this.update(cx, |v, cx| {
+                            v.show_renamed(&old, &settled);
+                            // (after Tab the box is on the next item, which stays the selected one)
+                            if v.renaming.is_none() {
+                                v.set_reselect_renamed(settled.clone());
+                            }
+                            cx.notify();
+                        });
                     }
+                    let n2 = settled;
                     // a folder that is renamed: nothing of ours may hold one under it (issue 1236; see `workspace::release_paths`)
                     let _ = cx.update(|cx| crate::workspace::release_paths(std::slice::from_ref(&f2), cx));
                     let ftp = rf_win::ftp::is_remote(&f2);
@@ -1816,7 +1948,7 @@ impl FolderView {
                 item(MENU_REFRESH, t!("Yenile\tCtrl+R")),
                 ExtraItem { enabled: !shares, ..item(MENU_NEW_FOLDER, t!("Yeni klasör\tCtrl+Shift+N")) },
                 ExtraItem { enabled: !shares, ..item(MENU_NEW_TEXT, t!("Yeni metin belgesi")) },
-                ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: !shares && (cloud_clipboard() || rf_win::clipboard::can_paste()) },
+                ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: !shares && (cloud_clipboard() || crate::archive_view::can_paste()) },
                 item(MENU_TERMINAL, crate::ctx_menu::terminal_labels().0),
                 item(MENU_TERMINAL_ADMIN, crate::ctx_menu::terminal_labels().1),
                 item(MENU_COPY_PATH, t!("Yolu kopyala")),
@@ -2207,6 +2339,8 @@ fn drag_ftp_items_out(items: Vec<(String, bool)>) {
                 return;
             }
         };
+        // (a program they are dropped on may open them where they are, and save there)
+        crate::archive_view::note_as_made(&dest);
         rf_win::sta::run_drag(move |owner| {
             if let Err(e) = rf_win::dnd::drag_out_copy_only(owner, ui_thread, &real) {
                 log::warn!("drag: {e:#}");
@@ -2264,7 +2398,7 @@ fn paste_as_file(what: Pasted, dir: PathBuf, view: WeakEntity<FolderView>, cx: &
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
             let _ = view.update(cx, |v, cx| v.expect_new_item(name, true, cx));
         }
-        Err(e) => log::warn!("paste as a file: {e:#}"),
+        Err(e) => tell_new_item_failed(e, cx),
     })
     .detach();
 }
@@ -2294,6 +2428,11 @@ pub(crate) fn write_pasted(what: Pasted, dir: PathBuf, cx: &App) -> Task<anyhow:
 }
 
 pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
+    drag_archive_items_out_then(items, || {});
+}
+
+/// [`drag_archive_items_out`], then `ended` on the drag's thread once the drag is over.
+pub(crate) fn drag_archive_items_out_then(items: Vec<PathBuf>, ended: impl FnOnce() + Send + 'static) {
     #[cfg(windows)]
     let ui_thread = unsafe {
         let tid = windows::Win32::System::Threading::GetCurrentThreadId();
@@ -2306,7 +2445,12 @@ pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (members, stop) = (items.clone(), cancel.clone());
     let handle = std::thread::spawn(move || {
-        let copies = crate::archive_view::extract_items(&items, &|| stop.load(std::sync::atomic::Ordering::Relaxed), &mut |_| {});
+        // The same members dragged again take the copies the last drag made while the archive is unchanged (issue 7116), so a
+        // drag let go without a drop does not extract the whole selection again into another temp folder.
+        let copies = match crate::archive_view::dragged_copies(&items) {
+            Some(copies) => Ok(copies),
+            None => crate::archive_view::extract_items(&items, &|| stop.load(std::sync::atomic::Ordering::Relaxed), &mut |_| {}),
+        };
         // (so a drop of the copies back into the folder they came from is known: see `workspace::drop_files_then`)
         if let Ok(c) = &copies {
             crate::archive_view::note_dragged(&items, c);
@@ -2317,6 +2461,7 @@ pub(crate) fn drag_archive_items_out(items: Vec<PathBuf>) {
         if let Err(e) = rf_win::dnd::drag_out_deferred(owner, ui_thread, members, handle, cancel) {
             log::warn!("drag: {e:#}");
         }
+        ended();
     });
 }
 
@@ -2340,6 +2485,12 @@ fn drag_large_archive_items_out(items: Vec<PathBuf>) {
 
 /// An OLE drag of `items` out of the window (the selection, or a recent item of the Home page).
 pub(crate) fn drag_paths_out(items: Vec<PathBuf>) {
+    drag_paths_out_then(items, || {});
+}
+
+/// [`drag_paths_out`], then `ended` on the drag's thread once the drag is over, dropped or not (the Shelf looks then which of its
+/// items were moved away).
+pub(crate) fn drag_paths_out_then(items: Vec<PathBuf>, ended: impl FnOnce() + Send + 'static) {
     {
         if items.is_empty() {
             return;
@@ -2357,6 +2508,7 @@ pub(crate) fn drag_paths_out(items: Vec<PathBuf>) {
             if let Err(e) = rf_win::dnd::drag_out(owner, ui_thread, &items) {
                 log::warn!("drag: {e:#}");
             }
+            ended();
         });
     }
 }
@@ -2579,6 +2731,20 @@ mod delete_ask_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The windows tell the user from this error (it was only in the log, and Create shortcut looked dead in a read-only folder).
+    #[test]
+    fn a_shortcut_that_cannot_be_made_is_an_error() {
+        let base = std::env::temp_dir().join(format!("rf-no-shortcut-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("a.txt");
+        std::fs::write(&file, b"a").unwrap();
+        let made = super::make_shortcuts(std::slice::from_ref(&file), &base.join("missing"));
+        let nothing = super::make_shortcuts(&[], &base);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(made.is_err());
+        assert!(nothing.is_ok());
+    }
+
     /// A junction inside is moved up as the item it is; what it leads to stays where it is.
     #[cfg(windows)]
     #[test]
@@ -2953,10 +3119,10 @@ mod tests {
         pause.store(false, Ordering::Relaxed);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
         cancel.store(true, Ordering::Relaxed);
-        let rec = work.join().unwrap();
+        let mut rec = work.join().unwrap();
         assert_eq!(rec.moves.len(), 1);
         assert!(rec.removed.is_empty());
-        assert!(unflatten(&rec).unwrap());
+        assert!(unflatten(&mut rec).unwrap());
         assert_eq!(listing(&root), before);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2978,7 +3144,7 @@ mod tests {
         assert!(flatten(&root, &t, &mut rec).unwrap());
         assert_eq!(listing(&root).len(), 2, "both files and no folder");
         assert!(root.join("dot.txt").is_file() && root.join("plain.txt").is_file());
-        assert!(unflatten(&rec).unwrap());
+        assert!(unflatten(&mut rec).unwrap());
         assert!(files.iter().all(|f| f.is_file()));
         std::fs::remove_dir_all(&verbatim).unwrap();
     }
@@ -3001,17 +3167,51 @@ mod tests {
         assert_eq!(rec.moves.len(), 3);
         assert_eq!(rec.removed.len(), 4); // Gün1, Gün1/derin, Gün2, bos
 
-        assert!(unflatten(&rec).unwrap());
+        assert!(unflatten(&mut rec).unwrap());
         assert_eq!(listing(&root), before); // folders (also the empty one) and files back
 
-        assert!(reflatten(&rec).unwrap());
+        assert!(reflatten(&mut rec).unwrap());
         assert_eq!(listing(&root), flat);
 
         // a file deleted after flattening: the rest still goes back, the miss is reported
         std::fs::remove_file(root.join("b.mp4")).unwrap();
-        assert!(unflatten(&rec).is_err());
+        assert!(unflatten(&mut rec).is_err());
         assert!(root.join("Gün1/derin/a.mp4").exists() && root.join("Gün1/a.mp4").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn flatten_undo_and_redo_leave_replacements_at_skipped_names() {
+        let root = std::env::temp_dir().join(format!("rf-flatten-skip-{}", std::process::id()));
+        let sub = root.join("sub");
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(sub.join(name), name).unwrap();
+        }
+        let t = fileops::Tracker::new(Box::new(|_, _, _| {}), Default::default());
+        let mut rec = Flattened::default();
+        assert!(flatten(&root, &t, &mut rec).unwrap());
+
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::rename(root.join("b"), root.join("aside")).unwrap();
+        std::fs::write(sub.join("b"), b"new b").unwrap();
+        assert!(unflatten(&mut rec).is_err());
+        assert_eq!(rec.moves.len(), 2);
+        assert!(rec.removed.is_empty());
+
+        std::fs::write(root.join("c"), b"new c").unwrap();
+        assert!(reflatten(&mut rec).is_err());
+        assert!(empty.is_dir());
+        assert_eq!(std::fs::read(sub.join("b")).unwrap(), b"new b");
+        assert_eq!(std::fs::read(root.join("a")).unwrap(), b"a");
+        std::fs::rename(sub.join("c"), root.join("saved")).unwrap();
+        assert!(unflatten(&mut rec).unwrap());
+        assert_eq!(std::fs::read(root.join("c")).unwrap(), b"new c");
+        assert_eq!(std::fs::read(sub.join("a")).unwrap(), b"a");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -3030,22 +3230,39 @@ fn short_name(target: &std::path::Path, is_dir: bool) -> Option<String> {
     name.map(|n| n.to_string_lossy().into_owned())
 }
 
+/// What a shortcut's file name ends in. On Linux a shortcut is a symbolic link: it has no ending of its own, and with ".lnk" at its end
+/// other programs took it for a Windows shortcut (Discord, 2026-12-28).
+pub(crate) const SHORTCUT_END: &str = if cfg!(target_os = "linux") { "" } else { ".lnk" };
+
 /// Makes a shortcut (.lnk) in `dir` to each of `paths`, never over an existing file ("x.lnk", "x (2).lnk", …), and records them for
-/// Ctrl+Z. Blocks (the shell, the disk): worker thread only.
-pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path) {
+/// Ctrl+Z. The error is that of the first one that could not be made; the others are made all the same. Blocks (the shell, the disk):
+/// worker thread only.
+pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path) -> anyhow::Result<()> {
     let mut made = Vec::new();
+    let mut failed = None;
+    let mut refused: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     for p in paths {
         let stem = short_shortcut_name(p).or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| t!("Kısayol").into());
-        let mut link = dir.join(format!("{stem}.lnk"));
+        let mut link = dir.join(format!("{stem}{SHORTCUT_END}"));
         let mut n = 2;
-        while link.exists() {
-            link = dir.join(format!("{stem} ({n}).lnk"));
+        while link.exists() || refused.iter().any(|(l, _)| *l == link) {
+            link = dir.join(format!("{stem} ({n}){SHORTCUT_END}"));
             n += 1;
         }
         match rf_win::shortcut::create(&link, p) {
             Ok(()) => made.push(link),
-            Err(e) => log::warn!("shortcut {link:?}: {e:#}"),
+            Err(e) if rf_win::shortcut::is_access_denied(&e) => refused.push((link, p.clone())),
+            Err(e) => {
+                log::warn!("shortcut {link:?}: {e:#}");
+                failed.get_or_insert(e);
+            }
         }
+    }
+    // (a folder that only an administrator may write in: Windows asks, as for a copy into it, issue 7547)
+    if !refused.is_empty() {
+        let (more, e) = rf_win::shortcut::create_asking(&refused);
+        made.extend(more);
+        failed = failed.or(e);
     }
     // Ctrl+Z takes these shortcuts away. Without a record it undid the operation BEFORE them: after a copy of two
     // pictures and a mistaken "Paste shortcut", Ctrl+Z sent the two pictures to the Recycle Bin and left the shortcut
@@ -3053,6 +3270,7 @@ pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path
     if !made.is_empty() {
         crate::undo::push(crate::undo::UndoOp::CreatedAll { paths: made });
     }
+    failed.map_or(Ok(()), Err)
 }
 
 /// Whether a drop makes shortcuts instead of moving or copying (issue 862): Alt, or Ctrl+Shift, held at the drop, as in Explorer and as
@@ -3119,7 +3337,9 @@ pub(crate) fn drop_on_program(program: PathBuf, files: Vec<PathBuf>, window: &mu
         let Ok((files, result)) = rx.await else { return };
         match result {
             Ok(Some(dest)) if links && !rf_win::ftp::is_ftp(&dest) => {
-                cx.background_spawn(async move { make_shortcuts(&files, &dest) }).await;
+                if let Err(e) = cx.background_spawn(async move { make_shortcuts(&files, &dest) }).await {
+                    tell_new_item_failed(e, cx);
+                }
             }
             Ok(Some(dest)) if !rf_win::dnd::is_invalid_drop(&files, &dest) => {
                 let kind = rf_win::dnd::default_transfer(&files, &dest, ctrl, shift);

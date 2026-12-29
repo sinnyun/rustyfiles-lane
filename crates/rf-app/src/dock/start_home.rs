@@ -82,6 +82,17 @@ fn read_recs(removed: &[(std::path::PathBuf, i64)]) -> Vec<(Pick, String)> {
         .collect()
 }
 
+const SEARCH_ROW_H: f32 = 34.0;
+const SEARCH_GAP: f32 = 12.0;
+
+/// Give the pins at least one row. On short screens the list scrolls within one row or gives way entirely.
+fn history_height(room: f32, count: usize, overview: bool) -> f32 {
+    let minimum = page::home_layout(0.0, 1, 0).height() + if overview { page::HEAD_H + page::SECTION_GAP + 42.0 } else { 0.0 };
+    let available = room - minimum - page::HEAD_H - SEARCH_GAP;
+    let rows = count.div_ceil(2).min(2).min((available / SEARCH_ROW_H).floor() as usize);
+    if rows == 0 { 0.0 } else { page::HEAD_H + SEARCH_ROW_H * rows as f32 + SEARCH_GAP }
+}
+
 fn heading(text: &'static str, color: Hsla) -> Div {
     div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(color).child(text)
 }
@@ -92,6 +103,8 @@ impl StartView {
     /// When the panel is hidden: the pictures that stay in the cache (see [`keep_icon_on_hide`]); evicted pictures are retired from
     /// GPUI's sprite atlas.
     pub(super) fn trim_icons_on_hide(&mut self, cx: &mut Context<Self>) {
+        // Let icons that exhausted retries during a transient shell stall try again on next open.
+        self.icons.forget_missing();
         let now: std::collections::HashSet<String> = self.recs.iter().filter_map(|e| if let Source::File(p) = &e.pick.source { Some(rec_key(p)) } else { None }).collect();
         let evicted = self.icons.retain_returning(|k| keep_icon_on_hide(k, &now));
         super::super::tray_strip::retire(evicted, cx);
@@ -222,19 +235,20 @@ impl StartView {
     /// The search field at the top of the panel: a pill, 36 px high, with the keyboard in it. (While the island's glass has grown into
     /// the panel the field stands in the island's row instead and this room holds the header: `start_row.rs`.)
     pub(super) fn render_search_field(&mut self, pal: Palette, frost: bool, cx: &App) -> impl IntoElement {
+        let radius = rf_win::dock::layout::field_radius(page::SEARCH_H);
         let pill = h_flex()
             .h(px(page::SEARCH_H))
             .w_full()
             .px(px(14.))
             .gap_2()
             .items_center()
-            .rounded(px(page::SEARCH_RADIUS))
+            .rounded(px(radius))
             .bg(pal.field_fill().hsla())
             .border_1()
             .border_color(pal.separator().hsla())
             .relative()
             // the New Year's frost (seasonal.rs)
-            .children(frost.then(|| crate::seasonal::frost(page::SEARCH_RADIUS, pal.mix < 0.5)))
+            .children(frost.then(|| crate::seasonal::frost(radius, pal.mix < 0.5)))
             .child(Icon::new(L::Search).size(icon::MD).text_color(pal.text_secondary().hsla()))
             .child(div().flex_1().min_w_0().text_size(px(14.)).child(crate::text_menu::input(&self.input).appearance(false).font_family(crate::dock::host::dock_input_font(cx))));
         div().flex_shrink_0().px(px(page::SIDE_PAD)).pt(px(page::TOP_PAD)).child(pill)
@@ -291,7 +305,7 @@ impl StartView {
             .when(!selected, |d| d.hover(move |s| s.bg(hover)))
             .child(icon)
             // the name under the icon: up to two centred lines
-            .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).child(app.name.clone()))
+            .child(div().w_full().h(px(30.)).px(px(6.)).text_size(px(12.)).line_height(px(15.)).text_center().line_clamp(2).text_ellipsis().child(app.name.clone()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.click_allowed() {
                     this.launch_app(a1.clone(), cx)
@@ -312,8 +326,62 @@ impl StartView {
         if let Some(f) = self.folder_at(i).cloned() {
             return Some(self.folder_tile(i, &f, pal, theme, cx));
         }
-        let app = self.pin_cells.get(i).and_then(|&a| self.apps.get(a)).cloned()?;
+        let app = self.pin_cells.get(i).and_then(|&a| self.pin_apps.get(a)).cloned()?;
         Some(self.pin_tile(i, &app, pal, theme, cx))
+    }
+
+    fn recent_searches(&self, height: f32, pal: Palette, cx: &Context<Self>) -> impl IntoElement {
+        let text = pal.text().hsla();
+        let secondary = pal.text_secondary().hsla();
+        let hover = pal.hover_fill().hsla();
+        let clear = div().id("clear-start-searches").cursor_pointer().px(px(8.)).py(px(4.)).rounded(px(6.))
+            .text_size(px(12.)).text_color(secondary).hover(move |s| s.bg(hover).text_color(text))
+            .child(t!("Tümünü temizle"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                if !this.live() { return; }
+                crate::settings::update(cx, |s| s.start_search_history.clear());
+                this.focus_field(window, cx);
+                this.quiet();
+            }));
+        let header = h_flex().h(px(page::HEAD_H)).flex_shrink_0().items_center().justify_between()
+            .child(heading(t!("Son aramalar"), text)).child(clear);
+        let mut list = v_flex().id("start-recent-searches").w_full().flex_1().min_h_0().overflow_y_scroll();
+        for (row, pair) in cx.global::<Settings>().start_search_history.chunks(2).take(5).enumerate() {
+            let mut line = h_flex().w_full().h(px(SEARCH_ROW_H)).flex_shrink_0().gap(px(8.));
+            for (column, query) in pair.iter().enumerate() {
+                let i = 2 * row + column;
+                let repeat = query.clone();
+                let remove = query.clone();
+                let label = query.clone();
+                let run = h_flex().id(("start-repeat", i)).flex_1().min_w_0().h_full().items_center().gap_2().px(px(8.))
+                    .rounded(px(6.)).cursor_pointer().hover(move |s| s.bg(hover))
+                    .child(Icon::new(L::Clock).size(icon::SM).text_color(secondary))
+                    .child(div().min_w_0().truncate().child(query.clone()))
+                    .tooltip(move |_, cx| rf_ui::tooltip::text(label.clone(), cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !this.live() { return; }
+                        // Repeat the search using today's results. Never launch an old target on a history click.
+                        this.input.update(cx, |s, cx| s.set_value(repeat.clone(), window, cx));
+                        this.on_query_changed(cx);
+                        this.focus_field(window, cx);
+                        this.quiet();
+                    }));
+                let forget = h_flex().id(("start-forget", i)).w(px(28.)).h(px(28.)).items_center().justify_center()
+                    .rounded(px(6.)).cursor_pointer().hover(move |s| s.bg(hover))
+                    .child(Icon::new(L::X).size(icon::XS).text_color(secondary))
+                    .tooltip(|_, cx| rf_ui::tooltip::label(t!("Listeden kaldır"), cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !this.live() { return; }
+                        crate::settings::update(cx, |s| s.start_search_history.retain(|q| q != &remove));
+                        this.focus_field(window, cx);
+                        this.quiet();
+                    }));
+                line = line.child(h_flex().flex_1().min_w_0().h_full().items_center().child(run).child(forget));
+            }
+            if pair.len() == 1 { line = line.child(div().flex_1()); }
+            list = list.child(line);
+        }
+        v_flex().h(px(height)).pb(px(SEARCH_GAP)).flex_shrink_0().child(header).child(list)
     }
 
     pub(super) fn render_home(&mut self, pal: Palette, theme: ThemePalette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -339,6 +407,10 @@ impl StartView {
         // (and a panel that has given up its own bottom row to the island's row has the height it had: the layout counts the row back in)
         let panel_h = f32::from(window.viewport_size().height) - crate::dock::grow_host::extra_bottom(cx) + crate::dock::grow_host::own_row_given_up(cx);
         let room = page::page_room(panel_h, self.notice.is_some());
+        let s = cx.global::<Settings>();
+        let count = if s.dock_search_history { s.start_search_history.len() } else { 0 };
+        let history = history_height(room, count, self.overview);
+        let room = room - history;
         // (an app started while the panel is open widens the middle island: the panel is placed again with the width that is left, and its
         // tiles go by the same one)
         self.dims = super::dims(cx);
@@ -504,6 +576,7 @@ impl StartView {
             .size_full()
             .px(px(PAD))
             .when(folder_open, |d| d.opacity(0.08))
+            .when(history > 0.0, |d| d.child(self.recent_searches(history, pal, cx)))
             .when(!self.overview || pins > 0, |d| d
                 .child(h_flex().h(px(page::HEAD_H)).flex_shrink_0().items_center().justify_between().child(heading(t!("Sabitlenenler"), text))
                     .when(!self.overview, |h| h.child(self.page_button("start-all", t!("Tümü"), false, pal, theme, cx, |this, window, cx| this.set_page(Page::All, window, cx)))))
@@ -721,6 +794,37 @@ mod tests {
         assert_eq!(avatar_px(1.5), 42);
         assert_eq!(avatar_px(2.0), 56);
         assert_eq!(avatar_px(0.0), 28, "a scale that was not read is 100 %");
+    }
+
+    #[test]
+    fn recent_searches_leave_room_for_the_pins_and_take_no_room_when_empty() {
+        use super::{history_height, page};
+        assert_eq!(history_height(720., 0, false), 0.);
+        assert_eq!(history_height(200., 10, false), 0.);
+        assert!(history_height(720., 1, false) > 0.);
+        assert_eq!(history_height(720., 4, false), history_height(720., 10, false));
+        for room in [380., 480., 600., 720.] {
+            let history = history_height(room, 10, false);
+            assert!(page::home_layout(room - history, 20, 6).height() + history <= room);
+        }
+    }
+
+    #[test]
+    fn start_searches_are_opt_in_and_separate_from_file_searches() {
+        use crate::settings::Settings;
+        let mut s = Settings::parse_lenient_pub("search_history = ['folder']").unwrap();
+        assert!(!s.dock_search_history && s.start_search_history.is_empty());
+        s.dock_search_history = true;
+        for i in 0..12 {
+            crate::workspace::remember_search(&mut s.start_search_history, &format!("app{i}"));
+        }
+        crate::workspace::remember_search(&mut s.start_search_history, " APP5 ");
+        let back = Settings::parse_lenient_pub(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert!(back.dock_search_history);
+        assert_eq!(back.search_history, ["folder"]);
+        assert_eq!(back.start_search_history.len(), 10);
+        assert_eq!(back.start_search_history[0], "APP5");
+        assert_eq!(back.start_search_history[1], "app11");
     }
 
     #[test]

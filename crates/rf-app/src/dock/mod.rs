@@ -88,7 +88,7 @@ pub(crate) mod parts_status;
 mod panel;
 pub(crate) use panel::panel_theme;
 pub(crate) mod panel_parts;
-mod plan;
+pub(crate) mod plan;
 pub(crate) mod popup_win;
 mod recent_apps;
 mod reorder;
@@ -100,8 +100,10 @@ pub mod status_card;
 pub(crate) mod side_card;
 pub(crate) mod size_slider;
 mod search;
-mod start;
+pub(crate) mod start;
 mod start_button;
+// the menus over the Start panel, on a glass window of their own
+mod start_menu;
 mod sys_menu;
 mod sysstate;
 mod thin;
@@ -162,6 +164,11 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
 /// (`shell/keylayer.rs`) calls it for a tap of the Windows key. False: it could not open (see `panel::toggle_start_reported`).
 pub fn toggle_start(cx: &mut App) -> bool {
     panel::toggle_start_reported(cx)
+}
+
+/// Whether the Start panel is the open one.
+pub fn start_open(cx: &App) -> bool {
+    panel::start_open(cx)
 }
 
 /// Win+A and Win+N: the right island's control centre or notification panel, as a click on its symbol does, on the monitor that has

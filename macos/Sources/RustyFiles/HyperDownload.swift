@@ -264,7 +264,18 @@ enum HyperDownload {
                         paused = flag.paused
                         _ = try? rpc.call(paused ? "aria2.pause" : "aria2.unpause", [gid])
                     }
-                    guard let v = (try? rpc.call("aria2.tellStatus", [gid])) as? [String: Any] else { continue }
+                    let answer: Any?
+                    do {
+                        answer = try rpc.call("aria2.tellStatus", [gid])
+                    } catch let e as FileOps.Failure where e.message.lowercased() == "no such download" {
+                        // cancelled in the add-on's own window and taken off its list before this looked
+                        // again: the card went on "downloading" for ever (issue 7580)
+                        update { card.cancelled() }
+                        return
+                    } catch {
+                        continue
+                    }
+                    guard let v = answer as? [String: Any] else { continue }
                     func num(_ k: String) -> UInt64 { UInt64(v[k] as? String ?? "") ?? 0 }
                     let status = v["status"] as? String ?? ""
                     let (done, total) = (num("completedLength"), num("totalLength"))

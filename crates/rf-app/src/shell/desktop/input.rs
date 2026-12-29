@@ -465,9 +465,10 @@ impl DesktopView {
         rf_win::sta::run_drag(move |owner| {
             let pieces: Vec<drag_picture::Piece> = icons
                 .iter()
-                .filter_map(|(im, at, side)| {
-                    let size = im.size(0);
-                    Some(drag_picture::Piece { data: im.as_bytes(0)?, size: (size.width.0 as u32, size.height.0 as u32), at: *at, side: *side })
+                .filter_map(|shown| {
+                    let size = shown.image.size(0);
+                    let size = (size.width.0 as u32, size.height.0 as u32);
+                    Some(drag_picture::Piece { data: shown.image.as_bytes(0)?, size, at: shown.at, side: shown.side, name: shown.name.draw() })
                 })
                 .collect();
             let picture = drag_picture::compose(&pieces, start);

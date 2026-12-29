@@ -38,6 +38,7 @@ pub mod bench {
         ExplorerPlusPlus,
         DoubleCommander,
         Sigma,
+        WinRust,
     }
     impl AppKind {
         pub fn name(self) -> &'static str {
@@ -50,6 +51,7 @@ pub mod bench {
                 AppKind::ExplorerPlusPlus => "Explorer++",
                 AppKind::DoubleCommander => "Double Commander",
                 AppKind::Sigma => "Sigma",
+                AppKind::WinRust => "WinRust",
             }
         }
         pub fn titles_its_folder(self) -> bool { true }
@@ -376,6 +378,7 @@ pub mod default_fm {
     pub fn forwarded_recently(_arg: &str) -> bool { false }
     pub fn note_forward(_arg: &str) {}
     pub fn other_folder_handler(_classes: &str) -> Option<OtherHandler> { None }
+    pub fn other_copy(_exe: &str, _classes: &str) -> Option<OtherHandler> { None }
     pub fn take_over_folders(exe: &str, classes: &str) -> anyhow::Result<()> { enable(exe, classes) }
     pub fn is_shell_place(_arg: &str) -> bool { false }
     pub fn open_place_in_explorer(_arg: &str) -> bool { false }
@@ -515,11 +518,15 @@ pub mod dock {
             pub fn from_xywh(x: i32, y: i32, w: i32, h: i32) -> Self {
                 Self { left: x, top: y, right: x + w, bottom: y + h }
             }
+            pub fn width(&self) -> i32 { self.right - self.left }
+            pub fn height(&self) -> i32 { self.bottom - self.top }
             pub fn contains(&self, x: i32, y: i32) -> bool {
                 x >= self.left && x < self.right && y >= self.top && y < self.bottom
             }
         }
         pub fn set_radius(_r: f32) {}
+        pub fn set_panel_radius(_r: f32) {}
+        pub fn set_field_radius(_r: u8) {}
         pub fn set_edge_gap(_g: f32) {}
         pub fn set_icon_gap(_g: f32) {}
         pub fn margin_bottom() -> f32 { 4.0 }
@@ -729,6 +736,7 @@ pub mod glass {
     pub fn attach(_hwnd: isize, _dark: bool) -> bool { false }
     pub fn detach(_hwnd: isize) {}
     pub fn set_opening(_hwnd: isize, _on: bool) {}
+    pub fn warm() {}
     pub fn set_dark(_hwnd: isize, _dark: bool) {}
     pub fn set_look(_look: LookParams) {}
     pub fn set_freezable(_hwnd: isize, _on: bool) {}
@@ -739,6 +747,7 @@ pub mod glass {
 }
 
 pub mod hotkey {
+    pub const DOUBLE_CTRL: &str = "ctrl ctrl";
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum HotkeyError {
         Invalid,
@@ -944,6 +953,7 @@ pub mod overlays {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     pub fn indexes(_dir: &Path, _names: Vec<String>, _cancel: Arc<AtomicBool>) -> Vec<(String, i32)> { Vec::new() }
+    pub fn is_shortcut_arrow(_index: i32) -> bool { false }
     pub fn picture(_index: i32, _size: u32) -> Option<crate::thumbs::Bgra> { None }
 }
 
@@ -991,8 +1001,8 @@ pub mod preview_host {
         pub position: f64,
         pub duration: f64,
     }
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum MediaEvent { Playing(bool), DoubleClick }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum MediaEvent { Playing(bool), DoubleClick, Failed(std::path::PathBuf) }
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum HandlerLookup {
         Found(u32),
@@ -1001,6 +1011,7 @@ pub mod preview_host {
         Unregistered { ext: String, clsid: String },
     }
     pub fn handler_for(_path: &Path) -> Option<u32> { None }
+    pub fn from_the_internet(_path: &Path) -> bool { false }
     pub fn lookup_handler(_path: &Path) -> HandlerLookup { HandlerLookup::None }
     pub fn is_playable(_path: &Path) -> bool { false }
     pub fn mf_decodes(_codec: &str) -> bool { false }
@@ -1360,6 +1371,7 @@ pub mod shortcut {
     pub fn save(_path: &Path, _d: &Details) -> anyhow::Result<()> { Ok(()) }
     pub fn hotkey_text(_hotkey: u16) -> String { String::new() }
     pub fn is_access_denied(_err: &anyhow::Error) -> bool { false }
+    pub fn create_asking(_refused: &[(PathBuf, PathBuf)]) -> (Vec<PathBuf>, Option<anyhow::Error>) { (Vec::new(), None) }
 }
 
 pub mod signature {
@@ -1880,6 +1892,7 @@ pub mod cursor_blur {
     pub const ARG: &str = "--cursor-blur";
     pub const MIN_LENGTH: u8 = 10;
     pub const MAX_LENGTH: u8 = 150;
+    pub const SHAKE_SIZE: u8 = 35;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Params {
@@ -1890,6 +1903,7 @@ pub mod cursor_blur {
         pub hide_speed: u8,
         pub blur: bool,
         pub shake: bool,
+        pub shake_size: u8,
     }
 
     impl Default for Params {
@@ -1902,6 +1916,7 @@ pub mod cursor_blur {
                 hide_speed: 30,
                 blur: true,
                 shake: false,
+                shake_size: SHAKE_SIZE,
             }
         }
     }

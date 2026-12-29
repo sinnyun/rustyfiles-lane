@@ -1738,9 +1738,8 @@ dependencies = [
 
 [[package]]
 name = "rarchive"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31561815d747c10d03eca190f10deb0167badbef67c448faf5df44472c8a1ff7"
+version = "0.1.2"
+source = "git+https://github.com/gelenmedya/rarchive?rev=19f7f66424c1df80084a73fc85dbc2cf73fe7028#19f7f66424c1df80084a73fc85dbc2cf73fe7028"
 dependencies = [
  "aes 0.8.4",
  "bzip2",
