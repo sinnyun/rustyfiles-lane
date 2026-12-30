@@ -8,6 +8,7 @@
 //!    `shell:` places never get here). A relative name is also tried inside the open folder, first, so a folder or file there with
 //!    the typed name always wins over a program of that name. If a place exists the tab goes there.
 //!    A phone's folder has no path: its address is made of names (`This PC\Phone\DCIM`) and is looked for next (`shell_address`).
+//!    So is a page of the Control Panel (`Control Panel\Programs`), which Windows shows in a window of its own.
 //! 2. only when no such place exists is the text a COMMAND: the first word (or the quoted first part) is the program, the rest are
 //!    its arguments as typed. The program is looked for as the Run box would (`rf_win::runcmd`), and started through the shell with
 //!    the open folder as the working directory (the profile folder when the tab shows something that is not a folder on disk). The
@@ -36,7 +37,7 @@ use std::time::{Duration, Instant};
 use rf_core::addrcmd::{self, Intent};
 use rf_win::runcmd::{self, Started};
 
-use crate::shell_address::Open;
+use crate::shell_address::{Open, Page, Panel};
 
 use super::*;
 
@@ -78,6 +79,8 @@ enum Outcome {
     File(PathBuf),
     /// A folder with no path on a disk, found by the names in its address (a phone's, issue 5694).
     Shell(Location),
+    /// A page of the Control Panel (issue 4404): Windows' own window shows it, the tab stays where it is.
+    Page(Page),
     /// No place and no program: the field does what it did before.
     Neither,
     /// A program was started (or Windows is still starting it, or the user declined its own prompt: nothing to show).
@@ -428,6 +431,16 @@ impl Workspace {
                 tab.update(cx, |v, cx| v.open_file_after_load(file, cx));
             }
             Outcome::Shell(loc) => go(self, loc, window, cx),
+            Outcome::Page(page) => {
+                let work = cx.background_spawn(async move { open_page(&page) });
+                cx.spawn_in(window, async move |_, cx| {
+                    if let Err(e) = work.await {
+                        log::warn!("address: a page of the Control Panel did not open: {e:#}");
+                        let _ = cx.update(|window, cx| crate::prompt::notice(t!("Açılamadı"), format!("{e:#}"), window, cx));
+                    }
+                })
+                .detach();
+            }
             Outcome::Neither => go(self, typed, window, cx),
             Outcome::Started => {}
             Outcome::Failed(why) => {
@@ -523,6 +536,29 @@ fn shell_place_in_time(text: &str, open: Option<&Open>) -> Option<Location> {
     })
 }
 
+/// [`crate::shell_address::control_panel`] with the same time limit.
+fn control_panel_in_time(text: &str) -> Panel {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (text, stopped) = (text.to_string(), stop.clone());
+    within(SHELL_LOOK_LIMIT, move || crate::shell_address::control_panel(&text, &stopped)).unwrap_or_else(|| {
+        log::warn!("address: the Control Panel did not answer in time");
+        stop.store(true, Ordering::Relaxed);
+        Panel::Elsewhere
+    })
+}
+
+/// Opens a page of the Control Panel in Windows' own window. Runs on a worker thread.
+fn open_page(page: &Page) -> anyhow::Result<()> {
+    if page.is_folder {
+        // (Explorer's own verb: the plain one is rustyfiles' when it is the default file manager, issue 2273)
+        rf_win::explorer_catch::quiet_for(Duration::from_secs(5));
+        if rf_win::default_fm::open_place_in_explorer(&page.parsing) {
+            return Ok(());
+        }
+    }
+    rf_win::shellfolder::open(&page.parsing)
+}
+
 /// Where the Enter of an Open/Save dialog leads, and whether that is a file to pick. `candidate` is the typed path read against the
 /// open folder, `dest` where it goes when nothing else is found. Runs on a worker thread.
 fn resolve_in_picker(text: &str, candidate: PathBuf, dest: Location, check_file: bool, by_names: bool, open_shell: Option<&Open>) -> (bool, Location) {
@@ -595,6 +631,14 @@ fn resolve_and_run(text: &str, typed: &Path, open_dir: Option<&Path>, open_shell
             Location::Path(p) if opens_as_file(&p, path_is_file_in_time(&p, Instant::now()), browse_archives, mount_disk_images) => Outcome::File(p),
             loc => Outcome::Shell(loc),
         };
+    }
+    if !matches!(intent, Intent::Place(_)) && crate::shell_address::may_be(typed) {
+        match control_panel_in_time(text) {
+            Panel::Page(page) => return Outcome::Page(page),
+            // (not the program `control` with the rest as its arguments)
+            Panel::NoSuchPage => return Outcome::Neither,
+            Panel::Elsewhere => {}
+        }
     }
     match intent {
         Intent::Place(p) => {
@@ -840,6 +884,24 @@ mod tests {
         }
         std::fs::create_dir_all(d.join(&name)).unwrap();
         assert!(matches!(run(&name, Some(&d), true), O::Go(p) if p == d.join(&name)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Issue 4404: the Control Panel by its name, whatever the setting for commands. Nothing is opened by the look.
+    #[test]
+    #[cfg(windows)]
+    fn the_control_panel_is_a_place_unless_the_open_folder_has_one_of_that_name() {
+        use super::Outcome as O;
+        let name = crate::t!("Denetim Masası");
+        let d = scratch("control-panel");
+        for commands in [false, true] {
+            assert!(matches!(run(name, None, commands), O::Page(p) if p.is_folder));
+            assert!(matches!(run(&format!("{name}\\"), Some(&d), commands), O::Page(_)));
+            // (not the program `control`)
+            assert!(matches!(run(&format!("{name}\\no such page"), Some(&d), commands), O::Neither));
+        }
+        std::fs::create_dir_all(d.join(name)).unwrap();
+        assert!(matches!(run(name, Some(&d), true), O::Go(p) if p == d.join(name)));
         let _ = std::fs::remove_dir_all(&d);
     }
 

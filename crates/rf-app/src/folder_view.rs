@@ -41,8 +41,10 @@ mod fold_memory;
 pub(crate) mod prop_cols;
 /// The file list and input methods: Chinese, Japanese and Korean names typed in it.
 mod list_ime;
+mod rename_caret;
 /// The Photos layout: justified rows of pictures under month headers.
 mod photos;
+mod picker_links;
 /// Combined duration of selected media files for the status bar.
 mod sel_duration;
 mod swipe;
@@ -1181,6 +1183,40 @@ fn location_fit_width(widest: f32) -> u16 {
     (widest + 16. + 12.).round().clamp(70., 1000.) as u16
 }
 
+/// The text style of the list's rows, for measuring a text in a mouse press or a command: `window.text_style()` is GPUI's default
+/// outside of a draw, not the font the window is drawn with.
+fn list_text_style(window: &Window, cx: &App) -> gpui::TextStyle {
+    gpui::TextStyle { font_family: cx.global::<rf_ui::Theme>().font_family.clone(), ..window.text_style() }
+}
+
+/// The marks a Details row draws after the name, inside the Name column.
+#[derive(Default)]
+struct NameMarks {
+    lock: bool,
+    tags: usize,
+    git: bool,
+    compare: bool,
+    sync: bool,
+}
+
+impl NameMarks {
+    /// The room they take, each with the cell's `gap` before it, so that a column fitted to its names does not cut a marked one. Pure.
+    fn room(&self, rem: f32, gap: f32) -> f32 {
+        [
+            self.lock.then_some(12.),
+            (self.tags > 0).then(|| self.tags as f32 * 8. + (self.tags - 1) as f32 * rem * 0.125),
+            // (the letter in the small text, no wider than that text is high)
+            self.git.then_some(rem * 0.75 + rem * 0.5),
+            self.compare.then_some(13. + rem * 0.25),
+            self.sync.then_some(14. + rem * 0.5),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|w| w + gap)
+        .sum()
+    }
+}
+
 /// Drag payload of a details-header column edge: the view it belongs to. Every view hears a drag's moves, and the other pane
 /// must not follow them.
 #[derive(Clone)]
@@ -1544,6 +1580,24 @@ pub static QUICK_LOOK_KEYS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::ne
 /// Whether a plain key typed in the list is the preview's. Inside a name being typed it is a letter of that name.
 fn is_previews_key(key: &str, keys: &[String], typing: bool) -> bool {
     !typing && keys.iter().any(|k| k == key)
+}
+
+/// A pane's own filter strip is there when it was opened, and as long as something of it still filters the pane: files would be missing
+/// with nothing to say why (a pane that was filtered before it had a strip of its own).
+fn filter_row_shown(opened: bool, has_text: bool, has_choices: bool) -> bool {
+    opened || has_text || has_choices
+}
+
+#[cfg(test)]
+mod filter_row_tests {
+    use super::filter_row_shown;
+
+    #[test]
+    fn a_filtered_pane_always_shows_its_strip() {
+        assert!(!filter_row_shown(false, false, false));
+        assert!(filter_row_shown(true, false, false), "opened, with nothing typed yet");
+        assert!(filter_row_shown(false, true, false) && filter_row_shown(false, false, true));
+    }
 }
 
 #[cfg(test)]
@@ -2016,6 +2070,60 @@ fn selected_picture_row(visible: &[u32], selected: &HashSet<u32>, entries: &[Ent
     })
 }
 
+fn cursor_entry_in(visible: &[u32], selected: &HashSet<u32>, cursor: Option<usize>, focus_walk: bool) -> Option<u32> {
+    // the cursor rests on an unselected item only after a Ctrl+arrow walk (`focus_walk`): keyboard commands (Quick Look
+    // on Space, for one) then act on it; after any other change the cursor only answers when that item is selected
+    cursor
+        .and_then(|c| visible.get(c).copied())
+        .filter(|ei| focus_walk || selected.contains(ei))
+        .or_else(|| (selected.len() == 1).then(|| *selected.iter().next().unwrap()))
+}
+
+/// Entry numbers opened by Enter or the menu's Open: the cursor item during a Ctrl+arrow walk or
+/// when it is the only selection, otherwise the acted-on selection in the list's order.
+fn open_entries_in(
+    visible: &[u32],
+    selected: &HashSet<u32>,
+    cursor: Option<usize>,
+    focus_walk: bool,
+    tc_on: bool,
+) -> Vec<u32> {
+    match cursor_entry_in(visible, selected, cursor, focus_walk) {
+        Some(c) if selected.len() <= 1 => vec![c],
+        // (in the list's order: a player plays them in the order it gets them, issues 5142 and 5250)
+        _ => {
+            let under_cursor = cursor.and_then(|c| visible.get(c)).copied();
+            acted_on_of(selected, tc_on, under_cursor, visible)
+        }
+    }
+}
+
+fn preview_entry_in(visible: &[u32], selected: &HashSet<u32>, cursor: Option<usize>, focus_walk: bool, entries: &[Entry]) -> Option<u32> {
+    cursor_entry_in(visible, selected, cursor, focus_walk).or_else(|| {
+        let row = selected_picture_row(visible, selected, entries)?;
+        visible.get(row).copied()
+    })
+}
+
+/// Whether Space can open a single-file preview or a two-file comparison in DirectLook.
+/// Deselecting a third item (or a marquee over two files) leaves the cursor outside the selection,
+/// so `preview_entry_in` can be `None` for non-image files even though two files are selected to compare.
+fn can_preview_entries(
+    visible: &[u32],
+    selected: &HashSet<u32>,
+    cursor: Option<usize>,
+    focus_walk: bool,
+    entries: &[Entry],
+    path_of: impl Fn(u32) -> Option<PathBuf>,
+    inside_archive: impl Fn(&Path) -> bool,
+) -> bool {
+    preview_entry_in(visible, selected, cursor, focus_walk, entries)
+        .filter(|&ei| entries.get(ei as usize).is_some())
+        .and_then(&path_of)
+        .is_some()
+        || crate::workspace::two_selected_files_in(visible, selected, entries, path_of, inside_archive).is_some()
+}
+
 /// Selects `visible[from..=to]` (either way round) in place of everything else, and gives back the index the keyboard is left on.
 fn select_between(selected: &mut HashSet<u32>, visible: &[u32], from: usize, to: usize) -> usize {
     selected.clear();
@@ -2286,7 +2394,7 @@ pub struct FolderView {
     content_width: Pixels,
     /// The list's height at its last paint (the convert ring is kept inside it, `convert_ring::fit_center`).
     content_height: Pixels,
-    /// The window's size at the list's last paint (the convert ring is kept inside the window).
+    /// The window's size at the list's last drawing (the convert ring is kept inside the window, and `content_width` follows its change).
     viewport: Size<Pixels>,
     /// Where the item area starts on screen (the probe's corner): the Column view's band is drawn from there (issue 263).
     content_origin: Point<Pixels>,
@@ -2452,9 +2560,13 @@ pub struct FolderView {
     pending_rename: bool,
     /// Shown by the Open/Save dialog: opening a file picks it instead.
     picking: bool,
+    picker_links: picker_links::Targets,
     /// `filter.query` was typed into the filter strip, not the search box: the two share it, and a tab brought back to the front
     /// gives it back to the one that wrote it (it went to the search box, whose closing then emptied the filter).
     pub(crate) query_by_filter: bool,
+    /// The filter strip over this pane was opened (Settings → `dual_pane_own_toolbar`: each pane of a split tab has its own; the one
+    /// shared strip is the window's). See [`Self::filter_row_shown`].
+    pub(crate) filter_row: bool,
     /// The search box's text as it was typed (`filter.query` has "kind:video" as the list of that kind's extensions).
     typed_query: String,
     /// What the filter strip is set to for this tab (`filter.picks` is what the list makes of it).
@@ -3073,7 +3185,9 @@ impl FolderView {
             reselect_many: None,
             pending_rename: false,
             picking: false,
+            picker_links: Default::default(),
             query_by_filter: false,
+            filter_row: false,
             typed_query: String::new(),
             choices: Default::default(),
             picks_made_for: None,
@@ -3644,7 +3758,9 @@ impl FolderView {
         let Location::Path(dir) = self.location() else { return };
         let (dir, filter, sort) = (dir.clone(), self.column_filter(), self.sort);
         let shown = filter.prepare();
-        let mut rows: Vec<Entry> = self.entries.iter().filter(|e| shown.accepts(e)).cloned().collect();
+        let mut rows: Vec<Entry> = self.entries.iter().enumerate()
+            .filter(|(i, e)| shown.accepts(e) && self.keeps_picker_link(*i as u32, e, &filter))
+            .map(|(_, e)| e.clone()).collect();
         rows.sort_by(|a, b| sort.compare(a, b));
         self.column_reads.forget(&dir);
         self.column_cache.insert(dir, Arc::new(rows));
@@ -3657,6 +3773,16 @@ impl FolderView {
             t!("Bu klasör boş")
         } else {
             t!("Eşleşen öğe yok")
+        }
+    }
+
+    /// The line under [`Self::empty_text`]: text typed in the search box only filters the open folder until Enter is pressed, and
+    /// with nothing found here the search looked broken (issue 8000). Not for the filter bar, whose Enter searches nothing.
+    fn empty_hint(&self) -> &'static str {
+        if enter_searches_on(self.location(), &self.filter.query, self.query_by_filter) {
+            t!("Alt klasörlerde de aramak için Enter'a basın")
+        } else {
+            ""
         }
     }
 
@@ -3703,6 +3829,7 @@ impl FolderView {
                 }
                 None => {
                     let _ = rf_win::list_dir(&d2, SIDE_COLUMN_BATCH, &|| false, &mut |b| v.extend(b));
+                    picker_links::filter_column(&mut v, &d2, &shown);
                 }
             }
             let shown = shown.prepare();
@@ -4023,7 +4150,7 @@ impl FolderView {
                         .p_1(),
                 )
                 .when(count == 0 && !self.loading, |d| {
-                    d.child(div().absolute().inset_0().child(empty_state(p, L::FolderOpen, self.empty_text().to_string(), "")))
+                    d.child(div().absolute().inset_0().child(empty_state(p, L::FolderOpen, self.empty_text().to_string(), self.empty_hint())))
                 })
                 // the thin scrollbar of the other layouts (issue 560)
                 .when(count > 0, |d| d.child(Scrollbar::list("col-cur-scrollbar", &self.scroll, scrollbar_mode())))
@@ -5021,6 +5148,7 @@ impl FolderView {
             self.nav_anim = None;
             self.soft_pending = None;
             Arc::make_mut(&mut self.entries).clear();
+            self.picker_links = Default::default();
             self.entries_gen += 1;
             self.grouped_at = 0;
             self.photo_aspects.clear();
@@ -5728,6 +5856,9 @@ impl FolderView {
                 }
             }
         }
+        if done {
+            self.read_picker_links(cx);
+        }
         // Small folders: keep fully sorted while streaming. Huge folders: append now, sort once at the end.
         if done && self.try_install_view(view) {
             // sorted on the listing thread
@@ -6075,6 +6206,7 @@ impl FolderView {
         }
         self.entries = Arc::new(new_entries);
         self.entries_gen += 1;
+        self.read_picker_links(cx);
         // A watcher patch or reload updated this folder; drop any cached side-column copy so going back to its parent shows the new list (issue 3818).
         if let Some(dir) = self.location().path().map(Path::to_path_buf) {
             self.forget_column(&dir);
@@ -6207,12 +6339,17 @@ impl FolderView {
                     compute_view_ranked(&self.entries, &self.filter, self.sort, self.sort_then, self.group, extra, ranks.as_deref().map(|r| r.as_slice()))
                 }
             };
-            match self.filter.picks.tagged_paths() {
-                Some(paths) => {
-                    let tagged = |i: u32| self.entries[i as usize].is_dir() || self.path_of(i).is_some_and(|p| paths.contains(&rf_core::navtree::norm(&p)) != self.filter.picks.without_tagged);
-                    view_of_kept(&self.entries, view.sorted, Some(&tagged), &self.filter, self.sort, self.sort_then, self.group, extra)
-                }
-                None => view,
+            let tagged = self.filter.picks.tagged_paths();
+            if tagged.is_some() || self.picker_links.active() {
+                let keep = |i: u32| {
+                    let e = &self.entries[i as usize];
+                    self.keeps_picker_link(i, e, &self.filter) && (e.is_dir() || tagged.is_none_or(|paths| {
+                        self.path_of(i).is_some_and(|p| paths.contains(&rf_core::navtree::norm(&p)) != self.filter.picks.without_tagged)
+                    }))
+                };
+                view_of_kept(&self.entries, view.sorted, Some(&keep), &self.filter, self.sort, self.sort_then, self.group, extra)
+            } else {
+                view
             }
         };
         self.install_view(view);
@@ -6368,7 +6505,13 @@ impl FolderView {
                     && !self.group.needs_extra()
                     && self.filter.picks.tagged_paths().is_none() =>
             {
-                self.install_view(v);
+                if self.picker_links.active() {
+                    // The listing thread knew the sort order before we knew which shortcuts to keep.
+                    self.sorted_cache = Some((self.sort, self.entries_gen, v.sorted));
+                    self.rebuild_visible();
+                } else {
+                    self.install_view(v);
+                }
                 true
             }
             _ => false,
@@ -7098,6 +7241,33 @@ impl FolderView {
         self.query_by_filter = true;
     }
 
+    /// Whether something is chosen in the filter strip beside its name box.
+    pub(crate) fn has_choices(&self) -> bool {
+        self.choices != Default::default()
+    }
+
+    /// Takes back what was chosen in the filter strip.
+    pub(crate) fn clear_choices(&mut self, cx: &mut Context<Self>) {
+        self.choices = Default::default();
+        self.picks_made_for = None;
+        self.set_picks(Default::default(), cx);
+    }
+
+    /// Whether this pane's own filter strip is there: opened, or the pane is still filtered by it.
+    pub(crate) fn filter_row_shown(&self) -> bool {
+        filter_row_shown(self.filter_row, self.query_by_filter && !self.filter.query.is_empty(), self.has_choices())
+    }
+
+    /// Closes this pane's own filter strip: the pane shows all its files again (the search box's text is not the strip's to clear).
+    pub(crate) fn close_filter_row(&mut self, cx: &mut Context<Self>) {
+        self.filter_row = false;
+        if self.query_by_filter {
+            self.set_query(String::new(), cx);
+        }
+        self.clear_choices(cx);
+        cx.notify();
+    }
+
     pub(crate) fn set_picks(&mut self, picks: rf_core::entry::Picks, cx: &mut Context<Self>) {
         if self.filter.picks != picks {
             self.filter.picks = picks;
@@ -7266,14 +7436,42 @@ impl FolderView {
     /// Down (`forward`) and Up in the rename box, with "rename_arrows" on: the name is applied and the item below (above) is renamed
     /// (issue 5137). True when the key was meant for that, also at the ends of the list, where it does nothing: the list's own arrows
     /// stop there too. (The wrapped box of the tiles keeps the arrows for its lines and never comes here.)
-    fn rename_arrow(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !cx.global::<crate::settings::Settings>().rename_arrows || self.multi.is_some() {
+    fn rename_arrow(&mut self, forward: bool, from_end: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let settings = cx.global::<crate::settings::Settings>();
+        if !settings.rename_arrows || (from_end && !settings.rename_keep_caret) || self.multi.is_some() {
             return false;
         }
-        let Some(ei) = self.renaming.as_ref().map(|(i, _)| *i) else { return false };
+        let Some((ei, RenameInput::Single(input))) = &self.renaming else { return false };
+        let ei = *ei;
+        let caret = if settings.rename_keep_caret && self.row_step() == 1 {
+            // Do not commit an unfinished IME composition or carry its selection to another file.
+            if input.update(cx, |s, cx| s.marked_text_range(window, cx).is_some()) {
+                return true;
+            }
+            let field = input.read(cx);
+            let whole = self.entry(ei).is_dir() || self.hidden_extension(ei, cx).is_some();
+            match rename_caret::arrow(&field.value(), field.selected_range(), whole, forward, from_end) {
+                rename_caret::Arrow::Collapse(at) => {
+                    input.update(cx, |s, cx| s.set_selected_range(at..at, cx));
+                    return true;
+                }
+                rename_caret::Arrow::Move(caret) => Some(caret),
+            }
+        } else {
+            None
+        };
         let at = self.visible.iter().position(|&i| i == ei);
         if at.is_some_and(|vi| arrow_has_neighbour(vi, self.visible.len(), self.row_step(), forward)) {
             self.rename_step(forward, window, cx);
+            // A validation error or confirmation can leave us without a new rename box.
+            if let (Some(caret), Some((next, RenameInput::Single(input)))) = (caret, &self.renaming)
+                && *next != ei
+            {
+                input.update(cx, |s, cx| {
+                    let at = caret.position(&s.value(), s.selected_range());
+                    s.set_selected_range(at..at, cx);
+                });
+            }
         }
         true
     }
@@ -8492,15 +8690,20 @@ impl FolderView {
         let name_color = crate::themes::name_colors(cx.global::<crate::settings::Settings>().file_type_colors, p.dark).and_then(|c| c.of(e));
         let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
         let renaming_here = rename_input.is_some();
+        // how far the Grid's rename box reaches past the name: its own border and padding (issue 4741)
+        let inset = if matches!(rename_input, Some(RenameInput::Multi(_))) { rf_ui::tokens::input::NAME_PAD_X + rf_ui::tokens::BORDER } else { px(0.) };
         let label: AnyElement = match rename_input {
             // Auto-growing multi-line rename box in Grid Tiles (issue 1700): floats over the bottom of the tile
             // (and any row below) without shifting neighbouring tiles.
             Some(RenameInput::Multi(inp)) => {
+                // centered like the label, and wider than it by the inset, so that the name wraps where the label did and stays where
+                // it was (issue 4741)
                 let box_el = rename_frame(p.card_bg, p.accent)
+                    .text_center()
                     .absolute()
-                    .top(px(-2.))
-                    .left_0()
-                    .right_0()
+                    .top(-rf_ui::tokens::BORDER)
+                    .left(-inset)
+                    .right(-inset)
                     .occlude()
                     .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                         let k = &ev.keystroke;
@@ -8634,13 +8837,14 @@ impl FolderView {
                 return label;
             }
             // (the name's own width, so that the marks and the name are centred together under the picture)
-            // (while renaming the box has no width of its own so the wrapper takes the room the marks leave: issue 7248)
+            // (while renaming the box has no width of its own so the wrapper takes the room the marks leave: issue 7248; the marks
+            // step aside by the inset, or the box covers part of them)
             h_flex()
                 .w_full()
                 .justify_center()
                 .items_start()
-                .children(mark.map(|m| m.mt(px(1.))))
-                .children(sync.map(|m| m.mt(px(1.)).px_0p5()))
+                .children(mark.map(|m| m.mt(px(1.)).relative().right(inset)))
+                .children(sync.map(|m| m.mt(px(1.)).px_0p5().relative().right(inset)))
                 .child(div().flex_shrink_1().min_w_0().when(renaming_here, |d| d.flex_1()).child(label))
                 .into_any_element()
         };
@@ -8962,6 +9166,7 @@ impl FolderView {
                     this.bump_selection();
                     this.cursor = Some(vi);
                     this.anchor = Some(vi);
+                    this.focus_walk = false;
                     // (nothing of an earlier press on this item is left for a release to act on)
                     this.drag_origin = None;
                     this.first_click = None;
@@ -10123,6 +10328,18 @@ impl FolderView {
         self.selection_paths()
     }
 
+    /// What the F5 / F6 question lists for `paths` (from [`Self::transfer_sources`]): the names the file list shows. A phone's items
+    /// are named by their shell names, as their paths end in shell ids.
+    pub fn transfer_names(&self, paths: &[PathBuf]) -> Vec<String> {
+        if matches!(self.location(), Location::Shell { .. }) {
+            let items: Vec<rf_win::shellfolder::ShellChild> = self.acted_on().into_iter().filter_map(|i| self.shell_items.get(i as usize).cloned()).collect();
+            if items.len() == paths.len() {
+                return crate::tc_confirm::shell_item_names(&items);
+            }
+        }
+        crate::tc_confirm::item_names(paths)
+    }
+
     /// The marked items' paths only (what the script interface tells: no item under the cursor stands in for them).
     pub fn marked_paths(&self) -> Vec<PathBuf> {
         let mut v: Vec<u32> = self.selected.iter().copied().collect();
@@ -10145,10 +10362,7 @@ impl FolderView {
     #[cfg(windows)]
     pub fn picker_selection_with_kind(&self, cx: &App) -> Vec<(PathBuf, bool)> {
         if matches!(self.location(), Location::Home) && !self.recent_selected.is_empty() {
-            let items = recent_items_with_kind(&self.places.read(cx).recent, &self.recent_selected);
-            if !items.is_empty() {
-                return items;
-            }
+            return recent_items_with_kind(&self.places.read(cx).recent, &self.recent_selected, &self.filter);
         }
         self.selection_with_kind()
     }
@@ -10559,6 +10773,12 @@ impl FolderView {
         }
     }
 
+    /// The item's name as it is on the disk: the entry's, or the new name of a rename whose change the listing has not taken yet
+    /// (`renamed`, issue 7617: a second rename started from the old name when the watcher never reported the first).
+    pub(crate) fn name_on_disk(&self, ei: u32) -> String {
+        disk_name(&self.entry(ei).name, self.renamed.as_ref())
+    }
+
     pub(crate) fn path_of(&self, ei: u32) -> Option<PathBuf> {
         if matches!(self.location(), Location::Shell { .. }) {
             // only items that are real files have a path; a phone's items have none
@@ -10660,7 +10880,16 @@ impl FolderView {
     pub(crate) fn can_preview(&self) -> bool {
         #[cfg(windows)]
         if self.location().cloud_address().is_some() { return self.cloud_file().is_some(); }
-        self.preview_target().is_some()
+        if matches!(self.location(), Location::Home) { return self.preview_target().is_some(); }
+        can_preview_entries(
+            &self.visible,
+            &self.selected,
+            self.cursor,
+            self.focus_walk,
+            &self.entries,
+            |ei| self.path_of(ei),
+            |p| crate::archive_view::split_inside(p).is_some(),
+        )
     }
 
     #[cfg(windows)]
@@ -10671,7 +10900,7 @@ impl FolderView {
         Some([-1isize, 1].map(|delta| {
             let index = *self.visible.get(row.checked_add_signed(delta)?)?;
             let e = self.entries.get(index as usize)?;
-            if !prefetchable_jpeg(e)
+            if !prefetchable_picture(e)
                 || self.path_of(index)? != selected.parent()?.join(&*e.name) { return None; }
             Some(e.clone())
         }))
@@ -10685,10 +10914,7 @@ impl FolderView {
             let name = path.file_name()?.to_string_lossy().into_owned();
             return Some((path, Entry::new(&name, rf_core::EntryKind::File, 0, 0, 0, 0)));
         }
-        let ei = self.cursor_entry().or_else(|| {
-            let row = selected_picture_row(&self.visible, &self.selected, &self.entries)?;
-            self.visible.get(row).copied()
-        })?;
+        let ei = preview_entry_in(&self.visible, &self.selected, self.cursor, self.focus_walk, &self.entries)?;
         let e = self.entries.get(ei as usize)?;
         // (a rename that has landed on the disk but not yet in the listing: the row already shows
         // the new name, so the pane carries it too instead of Entry.name's old one — issue 3526)
@@ -10707,12 +10933,7 @@ impl FolderView {
 
     /// Entry under the keyboard cursor, else the single selected entry.
     pub(crate) fn cursor_entry(&self) -> Option<u32> {
-        // the cursor rests on an unselected item only after a Ctrl+arrow walk (`focus_walk`): keyboard commands (Quick Look
-        // on Space, for one) then act on it; after any other change the cursor only answers when that item is selected
-        self.cursor
-            .and_then(|c| self.visible.get(c).copied())
-            .filter(|ei| self.focus_walk || self.selected.contains(ei))
-            .or_else(|| (self.selected.len() == 1).then(|| *self.selected.iter().next().unwrap()))
+        cursor_entry_in(&self.visible, &self.selected, self.cursor, self.focus_walk)
     }
 
     pub(crate) fn uses_multiline_rename(&self) -> bool {
@@ -10837,15 +11058,32 @@ impl FolderView {
         self.navigate(Location::Path(dir), cx);
     }
 
-    /// A rename is being carried out: the row of `old` shows `new` until the listing has the new name (see `renamed`).
-    pub(crate) fn show_renamed(&mut self, old: &str, new: &str) {
-        self.renamed = Some((old.into(), new.into()));
+    /// The row overlay of a rename under way (see `renamed`), for a caller that puts it back on a failed attempt.
+    pub(crate) fn renamed_overlay(&self) -> Option<(Arc<str>, Arc<str>)> {
+        self.renamed.clone()
     }
 
-    /// A rename did not happen (the answer was no, the name was taken, the system refused): the row shows its own name again.
-    pub(crate) fn rename_failed(&mut self, cx: &mut Context<Self>) {
+    /// A rename is being carried out: the row of `old` shows `new` until the listing has the new name (see `renamed`).
+    pub(crate) fn show_renamed(&mut self, old: &str, new: &str) {
+        let (entry_old, shown) = chain_renamed(self.renamed.take(), old, new);
+        self.renamed = Some((entry_old, shown));
+    }
+
+    /// A rename that worked is still shown only by the row overlay (`renamed`): the watcher never reported it, so the folder is
+    /// read again to bring the listing up to date (issue 7617).
+    pub(crate) fn reread_if_renamed(&mut self, cx: &mut Context<Self>) {
+        if self.renamed.is_some() {
+            self.soft_reload(cx);
+        }
+    }
+
+    /// A rename did not happen (the answer was no, the name was taken, the system refused): the row shows the name it had before
+    /// this attempt (`prev`, issue 7617: an earlier rename the listing has not taken yet stays shown).
+    pub(crate) fn rename_failed(&mut self, prev: Option<(Arc<str>, Arc<str>)>, cx: &mut Context<Self>) {
         self.clear_reselect();
+        // (the view may have gone elsewhere meanwhile: its overlay is already gone)
         if self.renamed.take().is_some() {
+            self.renamed = prev;
             cx.notify();
         }
     }
@@ -10862,6 +11100,9 @@ impl FolderView {
         if self.filter.patterns != patterns || self.filter.folders_only != folders_only {
             self.filter.patterns = patterns;
             self.filter.folders_only = folders_only;
+            if !self.loading && !self.picker_links.active() {
+                self.read_picker_links(cx);
+            }
             self.rebuild_visible();
             cx.notify();
         }
@@ -11285,6 +11526,9 @@ impl FolderView {
             if !self.selected.contains(&ei) {
                 self.select_only(vi);
                 self.reveal_item(vi);
+            } else {
+                // Right-clicking a selected item acts on the selection, not a prior Ctrl+arrow walk target.
+                self.focus_walk = false;
             }
         }
         cx.notify();
@@ -11549,7 +11793,7 @@ impl FolderView {
         cx.spawn(async move |this, cx| {
             let link = path.clone();
             let folder = cx.background_executor().spawn(async move {
-                if picking { shortcut_folder(&link).map(Location::Path) } else { shortcut_navigation(&link) }
+                if picking { picker_shortcut_location(&link) } else { shortcut_navigation(&link) }
             }).await;
             let _ = this.update(cx, |this, cx| match folder {
                 Some(loc) if cx.global::<crate::settings::Settings>().open_folders_in_new_tab && !this.picking => {
@@ -11618,11 +11862,7 @@ impl FolderView {
         if self.home_enter(cx) {
             return;
         }
-        let sel: Vec<u32> = match self.cursor.and_then(|c| self.visible.get(c)).copied() {
-            Some(c) if self.selected.len() <= 1 => vec![c],
-            // (in the list's order: a player plays them in the order it gets them, issues 5142 and 5250)
-            _ => self.acted_on(),
-        };
+        let sel = open_entries_in(&self.visible, &self.selected, self.cursor, self.focus_walk, self.tc_on);
         if sel.is_empty() {
             // Enter on nothing in an Open/Save window: its OK button, as in Windows' own (issue 1237: a folder picker took Enter
             // only after a click on "Select Folder")
@@ -12090,7 +12330,7 @@ impl FolderView {
             d
         };
         h_flex()
-            .h(px(if cx.global::<crate::settings::Settings>().windows_file_explorer_theme { 32. } else { 30. }))
+            .h(px(header_height(cx.global::<crate::settings::Settings>())))
             // (the scrollbar and the room kept for it are at the right whichever way the window reads, and a padding turns round with
             // the layout: the titles stood 20 px beside their columns right to left, issue 5608)
             .map(|d| match gpui::layout_rtl() {
@@ -12316,19 +12556,38 @@ impl FolderView {
         if cx.global::<crate::settings::Settings>().name_column_fills {
             return;
         }
-        let style = window.text_style();
-        let size = style.font_size.to_pixels(window.rem_size());
+        let style = list_text_style(window, cx);
+        let size = crate::settings::list_text_px(window);
+        let rem = f32::from(window.rem_size());
+        let s = cx.global::<crate::settings::Settings>();
+        let ext = ExtDisplay::from_settings(s);
+        // the cell's padding, its gap, and the checkbox, as the row sets them
+        let (pad, gap) = if s.windows_file_explorer_theme { (22. + rem * 0.5, rem * 0.375) } else { (rem, rem * 0.5) };
+        let checkbox = if s.show_checkboxes { 16. + gap } else { 0. };
         // (the longest names by their letters: measuring every one of 100 000 would hold the frame)
-        let mut names: Vec<&str> = self.visible.iter().filter_map(|&i| self.entries.get(i as usize)).map(|e| e.name.as_ref()).collect();
-        names.sort_by_key(|n| std::cmp::Reverse(n.chars().count()));
-        let widest = names
+        let mut longest: Vec<u32> = self.visible.iter().copied().filter(|&i| (i as usize) < self.entries.len()).collect();
+        longest.sort_by_cached_key(|&i| std::cmp::Reverse(self.entries[i as usize].shown().chars().count()));
+        let cols = self.visible_cols(cx);
+        let compared = self.compare_marks(cx);
+        let widest = longest
             .iter()
             .take(400)
-            .map(|n| f32::from(window.text_system().layout_line(*n, size, &[style.to_run(n.len())], None).width))
+            .map(|&i| {
+                let e = &self.entries[i as usize];
+                let name = self.row_label(e, ext, self.renamed.as_ref());
+                let text = f32::from(window.text_system().layout_line(&name, size, &[style.to_run(name.len())], None).width);
+                let marks = NameMarks {
+                    lock: e.attrs & rf_core::attrs::ENCRYPTED != 0,
+                    tags: if cols.tags { 0 } else { self.path_of(i).map_or(0, |p| cx.global::<crate::tags::Tags>().0.tags_of(&p).len()) },
+                    git: !cols.git && self.git.as_ref().is_some_and(|g| self.parent_of(i).is_some_and(|d| rf_win::git::state_for_child(g, d, &e.name).is_some())),
+                    compare: compared.as_ref().is_some_and(|m| self.compare_mark_of(m, i).is_some()),
+                    sync: !cols.sync && sync_width(e) > 0.,
+                };
+                text + marks.room(rem, gap)
+            })
             .fold(0., f32::max);
-        let checkbox = if cx.global::<crate::settings::Settings>().show_checkboxes { 24. } else { 0. };
-        // the icon + gap 8 + the cell's padding 16, and a little air
-        let want = (widest + f32::from(icons::row_icon_side(self.row_h())) + 8. + 16. + checkbox + 12.).round();
+        // the icon and the name have a gap after them each, and a little air
+        let want = (widest + f32::from(icons::row_icon_side(self.row_h())) + 2. * gap + pad + checkbox + 4.).round();
         let most = f32::from(self.content_width) - 20. - self.gutter() - 60.;
         let w = want.clamp(120., most.max(120.));
         self.name_live = None;
@@ -12342,8 +12601,8 @@ impl FolderView {
     fn fit_location_col(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.col_drag = None;
         self.location_live = None;
-        let style = window.text_style();
-        let size = style.font_size.to_pixels(window.rem_size());
+        let style = list_text_style(window, cx);
+        let size = crate::settings::list_text_px(window);
         // (the longest paths by their letters: measuring every one of 100 000 would hold the frame, as in `fit_name_col`)
         let mut paths: Vec<String> = self.visible.iter().filter_map(|&i| self.parent_of(i)).map(|d| d.to_string_lossy().into_owned()).collect();
         // the header word itself must stay whole when every path shown is short
@@ -13112,7 +13371,7 @@ impl FolderView {
             let text = self.search_stage.map_or_else(|| t!("Yükleniyor…").to_string(), |s| s.text().to_string());
             empty_state(p, L::LoaderCircle, text, "").into_any_element()
         } else if shown == 0 && !self.loading && !empty_keeps_columns(self.view_mode, self.current_dir().is_some()) {
-            empty_state(p, L::FolderOpen, self.empty_text().to_string(), "").into_any_element()
+            empty_state(p, L::FolderOpen, self.empty_text().to_string(), self.empty_hint()).into_any_element()
         } else if self.view_mode == ViewMode::Columns {
             self.render_columns(p, cx)
         } else if self.column_list(cx) {
@@ -13195,8 +13454,7 @@ impl FolderView {
                 let changed = this.update(cx, |v, cx| {
                     v.content_origin = bounds.origin;
                     v.content_height = bounds.size.height;
-                    v.viewport = window.viewport_size();
-                    let changed = v.content_width != bounds.size.width;
+                    let changed = other_width(v.content_width, bounds.size.width);
                     if changed {
                         v.content_width = bounds.size.width;
                         LAST_CONTENT_WIDTH.with(|w| w.set(bounds.size.width));
@@ -13819,6 +14077,9 @@ impl FolderView {
             let path = r.target.to_string_lossy();
             !hidden_recent.iter().any(|h| h.hides(&path, r.used_ms))
         });
+        // Home shares its history with every window. Apply this dialog's type only here, before pruning the checked rows.
+        let had_recent = !all_recent.is_empty();
+        all_recent.retain(|r| recent_matches_type(r, &self.filter));
         let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         let mut recent: Vec<places::Recent> = all_recent
             .iter()
@@ -14309,11 +14570,11 @@ impl FolderView {
             );
         }
 
-        let has_any_recent = !all_recent.is_empty() && shown("recent");
+        let has_any_recent = had_recent && shown("recent");
         let has_recent = !recent.is_empty() && shown("recent");
         // an empty list because Windows keeps none: said, with where to switch it on (issue 259)
-        let recent_off_note = all_recent.is_empty() && recent_off && shown("recent");
-        // the list has items, the two filters hid them all: said, so the filters stay and can be cleared
+        let recent_off_note = !had_recent && recent_off && shown("recent");
+        // the list has items, the filters hid them all: said, so the filters stay and can be cleared
         let recent_filtered_out = has_any_recent && recent.is_empty();
         let has_devices = has_devices && shown("devices");
         if has_recent {
@@ -14656,7 +14917,7 @@ impl FolderView {
                 let changed = this.update(cx, |v, cx| {
                     // (where this pane starts: the drive list of Alt+F2 opens over the right pane's Home too, not at the window's corner)
                     v.content_origin = bounds.origin;
-                    let changed = v.content_width != bounds.size.width;
+                    let changed = other_width(v.content_width, bounds.size.width);
                     if changed {
                         v.content_width = bounds.size.width;
                         LAST_CONTENT_WIDTH.with(|w| w.set(bounds.size.width));
@@ -14864,13 +15125,18 @@ fn recent_drag_paths(pressed: &Path, selected: &HashSet<PathBuf>, shown: &[(Path
     crate::ops::from_grabbed(out, Some(&pressed))
 }
 
-/// Checked recent items in list order, deduplicated by target path, carrying each item's `is_dir`.
+/// Recent already holds the resolved target's name, so we can match it without looking up the Windows shortcut.
+fn recent_matches_type(r: &places::Recent, filter: &Filter) -> bool {
+    r.is_dir || (!filter.folders_only && (filter.patterns.is_empty() || rf_core::entry::matches_patterns(&filter.patterns, &r.name)))
+}
+
+/// Checked recent items in list order. The picker can read them before Home redraws after a type change.
 #[cfg(any(windows, test))]
-fn recent_items_with_kind(recent: &[places::Recent], selected: &HashSet<PathBuf>) -> Vec<(PathBuf, bool)> {
+fn recent_items_with_kind(recent: &[places::Recent], selected: &HashSet<PathBuf>, filter: &Filter) -> Vec<(PathBuf, bool)> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for r in recent {
-        if selected.contains(&r.target) && seen.insert(r.target.clone()) {
+        if selected.contains(&r.target) && recent_matches_type(r, filter) && seen.insert(r.target.clone()) {
             out.push((r.target.clone(), r.is_dir));
         }
     }
@@ -14905,6 +15171,17 @@ fn occupied_grid_cols(visible: usize, capacity: usize, units: Option<&[GridUnit]
         if widest >= capacity { return capacity; }
     }
     widest
+}
+
+/// How wide a list of `content` px is when its window went from `was` to `now` px (0: not drawn yet): it takes the whole change, as what
+/// stands beside it keeps its width. A guess, for two panes side by side a wrong one: the list is measured after it, and drawn again then.
+fn width_after_resize(content: Pixels, was: Pixels, now: Pixels) -> Pixels {
+    if was <= px(0.) || now <= px(0.) { content } else { (content + now - was).max(px(0.)) }
+}
+
+/// Whether a measured width is another one than the list was laid out with (and not the same, added up with other roundings).
+fn other_width(laid_out: Pixels, measured: Pixels) -> bool {
+    (f32::from(laid_out) - f32::from(measured)).abs() > 0.01
 }
 
 fn centered_grid_offset(avail: f32, width: f32, cols: usize, gap: f32) -> f32 {
@@ -15161,6 +15438,28 @@ mod tile_tests {
     }
 
     #[test]
+    fn recent_items_follow_the_dialog_type_even_before_home_redraws() {
+        let recent = [
+            recent_entry("work", true),
+            recent_entry("book.XLSX", false),
+            recent_entry("notes.txt", false),
+            recent_entry("old.xls", false),
+        ];
+        let selected = recent.iter().map(|r| r.target.clone()).collect();
+        let checked = |patterns: &str, folders_only| {
+            let filter = super::Filter { patterns: patterns.into(), folders_only, ..Default::default() };
+            super::recent_items_with_kind(&recent, &selected, &filter)
+        };
+        let folder = (PathBuf::from("work"), true);
+        assert_eq!(checked("*.xls; *.xlsx", false), vec![folder.clone(), ("book.XLSX".into(), false), ("old.xls".into(), false)]);
+        assert_eq!(checked("*.txt", false), vec![folder.clone(), ("notes.txt".into(), false)]);
+        assert_eq!(checked("*.png", false), vec![folder.clone()]);
+        assert_eq!(checked("", true), vec![folder]);
+        assert_eq!(checked("", false).len(), recent.len());
+        assert_eq!(checked("*.*", false).len(), recent.len());
+    }
+
+    #[test]
     fn recent_items_with_kind_preserves_order_and_deduplicates() {
         let recent = vec![
             recent_entry("b.txt", false),
@@ -15174,7 +15473,7 @@ mod tile_tests {
             .collect();
 
         assert_eq!(
-            super::recent_items_with_kind(&recent, &selected),
+            super::recent_items_with_kind(&recent, &selected, &super::Filter::default()),
             vec![
                 (PathBuf::from("b.txt"), false),
                 (PathBuf::from("folder"), true),
@@ -15326,6 +15625,20 @@ mod tile_tests {
             assert!(row <= avail && avail - row < cols as f32, "{cols} tiles: {row} of {avail} px");
         }
     }
+    #[test]
+    fn the_list_takes_the_change_of_the_window_s_width() {
+        use super::{other_width, width_after_resize};
+        use gpui::px;
+        assert_eq!(width_after_resize(px(700.), px(1000.), px(1040.)), px(740.), "wider");
+        assert_eq!(width_after_resize(px(700.), px(1000.), px(960.)), px(660.), "narrower");
+        assert_eq!(width_after_resize(px(700.), px(1000.), px(200.)), px(0.), "never less than nothing");
+        assert_eq!(width_after_resize(px(700.), px(0.), px(960.)), px(700.), "a list not drawn yet");
+        // 0.8 px a step (one pixel at 125 %), 300 steps out: still the width that is measured, no second drawing
+        let guessed = (0..300).fold(px(700.), |w, i| width_after_resize(w, px(1000. + 0.8 * i as f32), px(1000. + 0.8 * (i + 1) as f32)));
+        assert!(!other_width(guessed, px(940.)), "{guessed:?}");
+        assert!(other_width(px(700.), px(700.8)), "a real pixel is another width");
+    }
+
     #[test]
     fn centered_grid_accounts_for_gaps_and_marquee() {
         use super::{centered_grid_offset, marquee_cols};
@@ -15530,6 +15843,16 @@ mod tile_tests {
         let filtered = compute_view(&entries, &filter, by_mod, rf_core::SortThen::NONE, GroupBy::None, None);
         let names: Vec<&str> = filtered.visible.iter().map(|&i| &*entries[i as usize].name).collect();
         assert_eq!(names, ["IMG_0001.jpg", "IMG_0002.jpg"]);
+    }
+
+    #[test]
+    fn a_fitted_name_column_has_room_for_the_marks_after_the_name() {
+        use super::NameMarks;
+        assert_eq!(NameMarks::default().room(16., 8.), 0.);
+        // three dots of 8 px with 2 px between them, and the gap after the name
+        assert_eq!(NameMarks { tags: 3, ..Default::default() }.room(16., 8.), 36.);
+        // every mark brings its own gap
+        assert_eq!(NameMarks { lock: true, git: true, ..Default::default() }.room(16., 8.), 20. + 28.);
     }
 
     #[test]
@@ -15930,6 +16253,24 @@ pub(crate) fn row_name(e: &Entry, ext: ExtDisplay, renamed: Option<&(Arc<str>, A
     }
 }
 
+/// `entry_name` as it is on the disk: the new name while the overlay holds the rename of this entry (issue 7617).
+pub(crate) fn disk_name(entry_name: &str, renamed: Option<&(Arc<str>, Arc<str>)>) -> String {
+    match renamed {
+        Some((old, new)) if &**old == entry_name => new.to_string(),
+        _ => entry_name.to_string(),
+    }
+}
+
+/// The overlay for renaming `old` to `new`: an overlay already showing `old` (an earlier rename the listing never took) keeps its
+/// first name, because the entry still bears that one (issue 7617).
+pub(crate) fn chain_renamed(prev: Option<(Arc<str>, Arc<str>)>, old: &str, new: &str) -> (Arc<str>, Arc<str>) {
+    let entry_old = match prev {
+        Some((entry_old, shown)) if &*shown == old || &*entry_old == old => entry_old,
+        _ => Arc::from(old),
+    };
+    (entry_old, Arc::from(new))
+}
+
 /// An error (issue 766), empty folder or empty filter shows a message instead
 /// of the list. The scroll handle still has the previous list's bounds.
 fn can_marquee(error: bool, visible: usize) -> bool {
@@ -15962,6 +16303,12 @@ fn marquee_reach(pos: (f32, f32), area: (f32, f32, f32, f32)) -> ((f32, f32), f3
         0.
     };
     ((pos.0.clamp(l, r.max(l)), pos.1.clamp(t, b.max(t))), over)
+}
+
+/// The height of the column header, in the interface's units. The preview pane's "2 files selected" bar beside it has the same one, so
+/// that their lower lines meet (seen under #5569).
+pub(crate) fn header_height(s: &crate::settings::Settings) -> f32 {
+    if s.windows_file_explorer_theme { 32. } else { 30. }
 }
 
 /// How fast the list scrolls under a selection box, in px a second, for a pointer `over` px past the top (negative: up) or the
@@ -16667,6 +17014,20 @@ pub(crate) fn shortcut_folder(link: &std::path::Path) -> Option<PathBuf> {
     rf_win::shortcut::resolve(link).ok().map(|i| i.target).filter(|t| !t.as_os_str().is_empty() && t.is_dir())
 }
 
+/// A picker browses a folder shortcut, including one that only has a shell ID list (PR 7663).
+/// Other shortcuts are picked as links, not as their targets.
+pub(crate) fn picker_shortcut_location(link: &Path) -> Option<Location> {
+    let target = rf_win::shortcut::resolve(link).ok()?.target;
+    if !target.as_os_str().is_empty() {
+        return target.is_dir().then_some(Location::Path(target));
+    }
+    #[cfg(windows)]
+    if let Some(place) = rf_win::shortcut::virtual_folder(link) {
+        return Some(Location::Shell { parsing: place.parsing, name: place.name });
+    }
+    None
+}
+
 /// A shortcut to a real folder or a saved Windows search opens that place in this window. A saved search's file is not a
 /// directory, so the ordinary shortcut-to-directory check alone would hand the Pixel's Camera and Pictures links to Explorer.
 fn shortcut_navigation(link: &Path) -> Option<Location> {
@@ -16778,7 +17139,8 @@ pub(crate) fn open_in_background_sorted(path: PathBuf, key: SortKey, ascending: 
                 let _ = std::fs::create_dir_all(&dir);
                 let local = dir.join(name);
                 if let Err(e) = rf_win::remote::download(&path.to_string_lossy(), &local) {
-                    log::warn!("ftp download {path:?}: {e}");
+                    // (the address can hold the server's password, and this log is what people send in with a report)
+                    log::warn!("ftp download {:?}: {e}", rf_core::history::redact_credentials(&path.to_string_lossy()));
                     return None;
                 }
                 local
@@ -16819,6 +17181,15 @@ pub(crate) fn open_in_background_sorted(path: PathBuf, key: SortKey, ascending: 
 
 impl Render for FolderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The width is measured after the list was laid out with it: without this every new size of the window was laid out with the
+        // width before it, and then drawn a second time.
+        let now = window.viewport_size();
+        let width = width_after_resize(self.content_width, self.viewport.width, now.width);
+        if width != self.content_width {
+            self.content_width = width;
+            LAST_CONTENT_WIDTH.with(|w| w.set(width));
+        }
+        self.viewport = now;
         // A hidden tab may have missed both disabling and enabling the add-on.
         #[cfg(windows)]
         if self.cloud_generation.is_some_and(|g| !crate::hyperdrive::is_current(g)) {
@@ -16934,7 +17305,7 @@ impl Render for FolderView {
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
-                if this.rename_arrow(true, window, cx) {
+                if this.rename_arrow(true, false, window, cx) {
                 } else if this.bin_key_move(1, false, cx) {
                 } else if !this.home_arrow(HomeMove::Down, cx) {
                     // (from the ".." row the keyboard comes down onto the first item: with no cursor a move down goes there)
@@ -16943,7 +17314,7 @@ impl Render for FolderView {
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectPrev, window, cx| {
-                if this.rename_arrow(false, window, cx) {
+                if this.rename_arrow(false, false, window, cx) {
                 } else if this.bin_key_move(-1, false, cx) {
                 } else if !this.home_arrow(HomeMove::Up, cx) {
                     // Settings → "parent_row": Up from the first row goes onto the ".." row, as in Total Commander, and Up there
@@ -17248,9 +17619,17 @@ impl Render for FolderView {
                 let bg = this.selected.is_empty();
                 this.show_context_menu(bg, window, cx)
             }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 // a key ends a wheel click's auto-scroll (and still does its own job)
                 this.end_autoscroll(cx);
+                let k = &ev.keystroke;
+                let m = k.modifiers;
+                if m.control && !m.shift && !m.alt && !m.platform && matches!(k.key.as_str(), "up" | "down")
+                    && this.rename_arrow(k.key == "down", true, window, cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 this.on_typeahead(ev, cx)
             }))
             .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| this.on_key_up(ev, cx)))
@@ -18768,7 +19147,7 @@ fn send_index_hits(paths: &[PathBuf], tx: &mpsc::UnboundedSender<Msg>, cancel: &
 
 #[cfg(test)]
 mod rename_name_tests {
-    use super::{ExtDisplay, row_name, shown_name, shown_new_name};
+    use super::{ExtDisplay, chain_renamed, disk_name, row_name, shown_name, shown_new_name};
     use rf_core::{Entry, EntryKind};
     use std::sync::Arc;
 
@@ -18825,6 +19204,21 @@ mod rename_name_tests {
 
         let renamed: (Arc<str>, Arc<str>) = ("4-Media.lnk".into(), "5-Media.lnk".into());
         assert_eq!(row_name(&file("4-Media.lnk"), no_links, Some(&renamed)), "5-Media");
+    }
+
+    /// Issue 7617: a rename whose change the listing never took still gives the name on the disk, and a second rename chains
+    /// onto the first entry name so its row shows the latest name.
+    #[test]
+    fn a_second_rename_before_the_listing_updates_starts_from_the_new_name() {
+        let first = chain_renamed(None, "a.txt", "b.txt");
+        assert_eq!(disk_name("a.txt", Some(&first)), "b.txt");
+        assert_eq!(disk_name("other.txt", Some(&first)), "other.txt");
+
+        let second = chain_renamed(Some(first), "b.txt", "c.txt");
+        assert_eq!((&*second.0, &*second.1), ("a.txt", "c.txt"));
+        assert_eq!(disk_name("a.txt", Some(&second)), "c.txt");
+        // the row still held by the entry shows the latest name
+        assert_eq!(row_name(&file("a.txt"), ExtDisplay { show: true, hide_shortcuts: false }, Some(&second)), "c.txt");
     }
 }
 
@@ -19350,6 +19744,27 @@ const PHOTO_ROW_STEP: isize = 1 << 20;
 /// waited for to its end.
 const WSEARCH_SILENCE: Duration = Duration::from_secs(8);
 
+/// Whether Enter would look further than the list does now: `query` came from the search box (`by_filter` false) and filters a folder.
+fn enter_searches_on(loc: &Location, query: &str, by_filter: bool) -> bool {
+    !query.trim().is_empty() && !by_filter && matches!(loc, Location::Path(_) | Location::Library { .. })
+}
+
+#[cfg(test)]
+mod empty_hint_tests {
+    use super::{Location, enter_searches_on};
+    use std::path::PathBuf;
+
+    #[test]
+    fn the_hint_is_for_the_search_box_in_a_folder_only() {
+        let dir = Location::Path(PathBuf::from(r"C:\files"));
+        assert!(enter_searches_on(&dir, "report", false));
+        assert!(!enter_searches_on(&dir, "report", true), "the filter bar");
+        assert!(!enter_searches_on(&dir, " ", false), "an empty folder");
+        let searched = Location::Search { root: PathBuf::from(r"C:\files"), query: "report".into() };
+        assert!(!enter_searches_on(&searched, "report", false), "the subfolders were searched already");
+    }
+}
+
 /// The folders of a library to search, without those that lie inside another of them: their files would be found twice.
 fn separate_folders(folders: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
@@ -19533,6 +19948,62 @@ mod selected_picture_tests {
         assert_eq!(selected_picture_row(&[1], &selected, &entries), None);
         assert_eq!(selected_picture_row(&[0, 2], &[0, 3].into_iter().collect(), &entries), Some(0));
         assert_eq!(selected_picture_row(&[0, 2], &Default::default(), &entries), None);
+    }
+
+    #[test]
+    fn space_can_compare_two_selected_files_after_deselecting_a_third() {
+        use std::collections::HashSet;
+        use std::path::{Path, PathBuf};
+
+        let entries = [
+            Entry::new("a.txt", EntryKind::File, 1, 1, 1, 0),
+            Entry::new("b.txt", EntryKind::File, 1, 1, 1, 0),
+            Entry::new("c.txt", EntryKind::File, 1, 1, 1, 0),
+            Entry::new("dir", EntryKind::Dir, 0, 1, 1, 0),
+        ];
+        let visible = [0, 1, 2, 3];
+        let path_of = |ei: u32| entries.get(ei as usize).map(|e| PathBuf::from(format!(r"C:\x\{}", e.name)));
+        let no_archive = |_: &Path| false;
+
+        // Three files selected, then the third is Ctrl-clicked off: two files stay selected while the cursor stays on the deselected row.
+        let two_files: HashSet<u32> = [0, 1].into_iter().collect();
+        assert!(super::can_preview_entries(&visible, &two_files, Some(2), false, &entries, path_of, no_archive));
+        // A marquee over two non-image files leaves no cursor at all.
+        assert!(super::can_preview_entries(&visible, &two_files, None, false, &entries, path_of, no_archive));
+        // A folder among the two cannot be compared, and an archive member has no path of its own to compare.
+        let file_and_dir: HashSet<u32> = [0, 3].into_iter().collect();
+        assert!(!super::can_preview_entries(&visible, &file_and_dir, Some(2), false, &entries, path_of, no_archive));
+        assert!(!super::can_preview_entries(&visible, &two_files, Some(2), false, &entries, path_of, |p| p.ends_with("b.txt")));
+        // When a filter hides one of the two selected files, only one is shown so there is no pair to compare.
+        assert!(!super::can_preview_entries(&[0, 2], &two_files, Some(1), false, &entries, path_of, no_archive));
+        // Three non-image files with the cursor outside the selection are neither a compare pair nor a single preview target.
+        let three_files: HashSet<u32> = [0, 1, 2].into_iter().collect();
+        assert!(!super::can_preview_entries(&visible, &three_files, Some(3), false, &entries, path_of, no_archive));
+    }
+
+    #[test]
+    fn enter_opens_the_selected_item_and_not_a_deselected_cursor() {
+        use std::collections::HashSet;
+
+        let visible = [2, 1, 0];
+        let one: HashSet<u32> = [0].into_iter().collect();
+        let none: HashSet<u32> = HashSet::new();
+        let two: HashSet<u32> = [0, 2].into_iter().collect();
+
+        // Deselecting item 1 leaves only item 0 selected while the cursor stays on row 1 (entry 1).
+        assert_eq!(super::open_entries_in(&visible, &one, Some(1), false, false), vec![0]);
+        // Clearing the selection (Esc, unchecking the last box, right-clicking empty space) opens nothing.
+        assert_eq!(super::open_entries_in(&visible, &none, Some(1), false, false), Vec::<u32>::new());
+        // A Ctrl+arrow focus walk still opens the focused item under the cursor.
+        assert_eq!(super::open_entries_in(&visible, &none, Some(1), true, false), vec![1]);
+        assert_eq!(super::open_entries_in(&visible, &one, Some(1), true, false), vec![1]);
+        // With Total Commander's keys, nothing marked still opens the item under the cursor.
+        assert_eq!(super::open_entries_in(&visible, &none, Some(1), false, true), vec![1]);
+        // Multiple selected items open in the order the list shows them, whatever the cursor is on.
+        assert_eq!(super::open_entries_in(&visible, &two, Some(1), false, false), vec![2, 0]);
+        assert_eq!(super::open_entries_in(&visible, &two, Some(1), true, false), vec![2, 0]);
+        // A single selected item hidden by the filter still opens instead of whatever row the cursor holds.
+        assert_eq!(super::open_entries_in(&[2, 1], &one, Some(0), false, false), vec![0]);
     }
 }
 
@@ -20497,23 +20968,31 @@ mod selection_summary_cache_tests {
 mod group_cache_tests;
 
 #[cfg(windows)]
-fn prefetchable_jpeg(e: &Entry) -> bool {
-    !e.is_dir() && !e.is_symlink() && !e.is_cloud_placeholder()
-        && (1..=32 << 20).contains(&e.size)
-        && (e.ext.eq_ignore_ascii_case("jpg") || e.ext.eq_ignore_ascii_case("jpeg"))
+fn prefetchable_picture(e: &Entry) -> bool {
+    // (a PNG holds the same picture in several times as many bytes as a JPEG, a 16-bit one in 4K about 40 MB)
+    let most = if e.ext.eq_ignore_ascii_case("png") { 64 << 20 } else { 32 << 20 };
+    !e.is_dir() && !e.is_symlink() && !e.is_cloud_placeholder() && (1..=most).contains(&e.size) && is_photo(&e.ext)
+}
+
+/// The pictures the pane can make ready before they are selected.
+#[cfg(windows)]
+pub(crate) fn is_photo(ext: &str) -> bool {
+    ["jpg", "jpeg", "png"].iter().any(|e| ext.eq_ignore_ascii_case(e))
 }
 
 #[cfg(all(test, windows))]
 mod adjacent_tests {
-    use super::prefetchable_jpeg;
+    use super::prefetchable_picture;
     #[test]
-    fn jpeg_prefetch_skips_placeholders_and_large_files() {
+    fn prefetch_skips_placeholders_and_large_files() {
         use rf_core::{Entry, EntryKind};
         let file = |name: &str, size, attrs| Entry::new(name, EntryKind::File, size, 0, 0, attrs);
-        assert!(prefetchable_jpeg(&file("a.JpEg", 32 << 20, 0)));
-        assert!(!prefetchable_jpeg(&file("a.jpg", (32 << 20) + 1, 0)));
-        assert!(!prefetchable_jpeg(&file("a.jpg", 1, 0x0040_0000)));
-        assert!(!prefetchable_jpeg(&file("a.png", 1, 0)));
-        assert!(!prefetchable_jpeg(&file("a.jpg", 0, 0)));
+        assert!(prefetchable_picture(&file("a.JpEg", 32 << 20, 0)));
+        assert!(!prefetchable_picture(&file("a.jpg", (32 << 20) + 1, 0)));
+        assert!(!prefetchable_picture(&file("a.jpg", 1, 0x0040_0000)));
+        assert!(prefetchable_picture(&file("a.PNG", 64 << 20, 0)));
+        assert!(!prefetchable_picture(&file("a.png", (64 << 20) + 1, 0)));
+        assert!(!prefetchable_picture(&file("a.psd", 1, 0)));
+        assert!(!prefetchable_picture(&file("a.jpg", 0, 0)));
     }
 }

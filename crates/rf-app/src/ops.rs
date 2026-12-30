@@ -327,7 +327,7 @@ pub(crate) async fn ask_no_room(folder: PathBuf, need: u64, free: u64, handle: A
     }
 }
 
-/// The "in use" window's layout: a big lock, the item with its icon, name and folder, and the programs that hold it. For a folder
+/// The "in use" window's layout: a lock by the title, the item with its icon, name and folder, and the programs that hold it. For a folder
 /// (or several items) each held file is a row with its path relative to the folder and the programs holding that file; programs
 /// Windows only names for the folder as a whole stay program rows (Discussion 3029). A single file is the item itself: its rows
 /// are the program rows as before.
@@ -791,17 +791,34 @@ impl FolderView {
         if paths.is_empty() {
             return;
         }
-        let task = cx.background_spawn(async move {
+        cx.spawn_in(window, async move |this, cx| {
+            // A turn followed by another turn straight away: the thumbnails the first turn brought on, and the shell's property store,
+            // still hold the picture, and Windows refuses to replace it ("being used by another process", 0x80070020). Waiting is what
+            // answers that; asking at once and giving up is not. The wait is the executor's clock, so no worker stands still for it,
+            // and the thumbnails that hold the file are free to finish.
             let mut errors = Vec::new();
             for p in &paths {
-                if let Err(e) = rf_win::rotate::rotate(p, clockwise) {
-                    errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy()));
+                let mut waited = 0u32;
+                loop {
+                    let one = p.clone();
+                    let attempt = cx.background_executor().spawn(async move { rf_win::rotate::rotate(&one, clockwise) }).await;
+                    match attempt {
+                        Ok(()) => break,
+                        // (five seconds: longer than a thumbnail takes, and short enough to say that a program has it open)
+                        Err(e) if rf_win::rotate::is_busy(&e) && waited < 50 => {
+                            waited += 1;
+                            cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                        }
+                        Err(e) => {
+                            errors.push(format!("{}: {e:#}", p.file_name().unwrap_or_default().to_string_lossy()));
+                            break;
+                        }
+                    }
+                }
+                if waited > 0 {
+                    log::warn!("rotate: waited {} ms for the file to be free: {}", waited * 100, p.display());
                 }
             }
-            errors
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let errors = task.await;
             let _ = this.update_in(cx, |v, window, cx| {
                 if matches!(v.location(), rf_core::Location::Tag(_)) {
                     v.refresh(cx);
@@ -1660,6 +1677,14 @@ fn confirm_extension_change(old: &str, new: &str, dir: bool, window: &mut Window
     }
 }
 
+/// Whether the rename box losing the keyboard, or a press outside it, applies the name. Not while the box's own right-click menu is
+/// open (text_menu.rs), and not while a question of ours is up in this window: Tab goes on to the next item while the last rename is
+/// still under way, and its "In use" or "already exists" window then took the keyboard in the middle of the next name, which was
+/// applied half typed.
+fn leaving_applies(window: &Window, cx: &App) -> bool {
+    !crate::fluent_menu::is_open(cx) && !crate::prompt::is_open_over(window, cx)
+}
+
 impl FolderView {
 
     /// "Flatten folder": every file in the subfolders of `dir` moves up into `dir` (unique
@@ -1700,12 +1725,15 @@ impl FolderView {
         }
         let Some(ei) = self.cursor_entry() else { return };
         let e = self.entry(ei);
+        let is_dir = e.is_dir();
+        let current = self.name_on_disk(ei);
+        let stem_len = name_parts(&current, is_dir).0.len();
         // Extensions hidden: edit only the name and keep the extension (as Explorer does)
         let name = match self.hidden_extension(ei, cx) {
-            Some(_) => e.name[..e.stem_len()].to_string(),
-            None => e.name.to_string(),
+            Some(_) => current[..stem_len].to_string(),
+            None => current,
         };
-        let sel_end = if e.is_dir() { name.len() } else { e.stem_len().min(name.len()) };
+        let sel_end = if is_dir { name.len() } else { stem_len.min(name.len()) };
         // the box holds the name in the isolate the row shows it in (issue 3527: the extension stood on the other side in the box)
         let (name, name_at) = crate::rtl::edit_text(&name);
         let (input, sub) = if self.uses_multiline_rename() {
@@ -1716,8 +1744,8 @@ impl FolderView {
                     crate::rtl::keep_edit_isolate(state, window, cx);
                 }
                 InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
-                // (not while the box's own right-click menu has the keyboard: text_menu.rs, as in multi_rename.rs)
-                InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.commit_rename(window, cx),
+                // (not when the box's own right-click menu or a question of ours takes the keyboard, see `leaving_applies`)
+                InputEvent::Blur if leaving_applies(window, cx) => this.commit_rename(window, cx),
                 _ => {}
             });
             (RenameInput::Multi(inp), sub)
@@ -1730,8 +1758,8 @@ impl FolderView {
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
-                // (not while the box's own right-click menu has the keyboard: text_menu.rs, as in multi_rename.rs)
-                InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.commit_rename(window, cx),
+                // (not when the box's own right-click menu or a question of ours takes the keyboard, see `leaving_applies`)
+                InputEvent::Blur if leaving_applies(window, cx) => this.commit_rename(window, cx),
                 _ => {}
             });
             (RenameInput::Single(inp), sub)
@@ -1751,7 +1779,7 @@ impl FolderView {
             }
             return;
         }
-        if self.renaming.is_some() && !crate::fluent_menu::is_open(cx) {
+        if self.renaming.is_some() && leaving_applies(window, cx) {
             self.commit_rename(window, cx);
         }
     }
@@ -1763,10 +1791,12 @@ impl FolderView {
         cx.notify();
     }
 
-    /// The extension (with its dot) that the list hides for this entry, if any.
+    /// The extension (with its dot) that the list hides for this entry, if any. Asked of the item's name on the disk: a rename the
+    /// listing has not taken yet changes its extension too (issue 7617).
     pub(crate) fn hidden_extension(&self, ei: u32, cx: &App) -> Option<String> {
         let ext = crate::folder_view::ExtDisplay::from_settings(cx.global::<crate::settings::Settings>());
-        hidden_ext_for(self.entry(ei), ext)
+        let name = self.name_on_disk(ei);
+        hidden_ext_of(&name, self.entry(ei).is_dir(), ext)
     }
 
     pub fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1788,7 +1818,7 @@ impl FolderView {
             Some(ext) if !typed.is_empty() => format!("{typed}{ext}"),
             _ => typed,
         };
-        let old = self.entry(ei).name.to_string();
+        let old = self.name_on_disk(ei);
         self.set_renaming(None, None);
         // the list has the keyboard again from here on: a dialog opened below gives it back to the list when it closes
         window.focus(&self.focus, cx);
@@ -1840,6 +1870,7 @@ impl FolderView {
             if let Some(dir) = self.parent_of(ei).map(|d| d.to_path_buf()) {
                 let from = dir.join(&old);
                 let is_dir = self.entry(ei).is_dir();
+                let prev_renamed = self.renamed_overlay();
                 self.set_reselect_renamed(new_name.clone());
                 // (the row shows the new name at once, not the old one until the watcher has seen the rename)
                 self.show_renamed(&old, &new_name);
@@ -1850,19 +1881,19 @@ impl FolderView {
                 cx.spawn(async move |this, cx| {
                     if let Some(r) = confirm_rx {
                         if !r.await.unwrap_or(false) {
-                            let _ = this.update(cx, |v, cx| v.rename_failed(cx));
+                            let _ = this.update(cx, |v, cx| v.rename_failed(prev_renamed.clone(), cx));
                             return;
                         }
                     }
                     // Another item already has that name: a free one is offered, instead of the shell's "parameter is incorrect".
                     let Some(settled) = settle_taken_name(&f2, n2.clone(), is_dir, handle, cx).await else {
-                        let _ = this.update(cx, |v, cx| v.rename_failed(cx));
+                        let _ = this.update(cx, |v, cx| v.rename_failed(prev_renamed.clone(), cx));
                         return;
                     };
                     let to = f2.with_file_name(&settled);
                     if settled != n2 {
                         let _ = this.update(cx, |v, cx| {
-                            v.show_renamed(&old, &settled);
+                            v.show_renamed(&n2, &settled);
                             // (after Tab the box is on the next item, which stays the selected one)
                             if v.renaming.is_none() {
                                 v.set_reselect_renamed(settled.clone());
@@ -1904,13 +1935,16 @@ impl FolderView {
                                 // a pinned folder renamed in the list: its pin follows it
                                 crate::places::pins_follow(cx, &from, Some(&to));
                             });
+                            // the watcher did not bring the new name within half a second: read the folder again (issue 7617)
+                            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                            let _ = this.update(cx, |v, cx| v.reread_if_renamed(cx));
                         }
                         other => {
                             if let Ok(Err(e)) = other {
                                 log::warn!("rename: {e:#}");
                             }
                             // nothing to wait for
-                            let _ = this.update(cx, |v, cx| v.rename_failed(cx));
+                            let _ = this.update(cx, |v, cx| v.rename_failed(prev_renamed.clone(), cx));
                         }
                     }
                 })
@@ -3353,9 +3387,18 @@ pub(crate) fn drop_on_program(program: PathBuf, files: Vec<PathBuf>, window: &mu
     }).detach();
 }
 
-/// The extension (with its dot) that a list hides for `e` under `ext`, preserving its original casing for rename commit.
-fn hidden_ext_for(e: &rf_core::Entry, ext: crate::folder_view::ExtDisplay) -> Option<String> {
-    (!e.is_dir() && ext.hides(&e.ext)).then(|| e.name[e.stem_len()..].to_string())
+/// `name` split into its stem and its extension with the dot (a folder or a dot-only name has an empty extension, as
+/// [`rf_core::rename::split_ext`] says, except that a trailing dot counts as none here: the list hides an extension only when it
+/// has letters after the dot).
+pub(crate) fn name_parts(name: &str, is_dir: bool) -> (&str, &str) {
+    let (stem, ext) = rf_core::rename::split_ext(name, is_dir);
+    if ext.len() > 1 { (stem, ext) } else { (name, "") }
+}
+
+/// The extension (with its dot) that a list hides for the item named `name`, preserving its original casing for rename commit.
+fn hidden_ext_of(name: &str, is_dir: bool, ext: crate::folder_view::ExtDisplay) -> Option<String> {
+    let (_, suffix) = name_parts(name, is_dir);
+    (!suffix.is_empty() && ext.hides(&suffix[1..])).then(|| suffix.to_string())
 }
 
 #[cfg(test)]
@@ -3377,17 +3420,8 @@ mod drag_order_tests {
 
 #[cfg(test)]
 mod hidden_ext_tests {
-    use super::hidden_ext_for;
+    use super::hidden_ext_of;
     use crate::folder_view::ExtDisplay;
-    use rf_core::{Entry, EntryKind};
-
-    fn file(name: &str) -> Entry {
-        Entry::new(name, EntryKind::File, 0, 0, 0, 0)
-    }
-
-    fn dir(name: &str) -> Entry {
-        Entry::new(name, EntryKind::Dir, 0, 0, 0, 0)
-    }
 
     #[test]
     fn a_short_shortcut_name_drops_a_files_extension_only() {
@@ -3406,13 +3440,13 @@ mod hidden_ext_tests {
         let no_links = ExtDisplay { show: true, hide_shortcuts: true };
         let none = ExtDisplay { show: false, hide_shortcuts: false };
 
-        assert_eq!(hidden_ext_for(&file("4-Media.lnk"), all), None);
-        assert_eq!(hidden_ext_for(&file("4-Media.lnk"), no_links).as_deref(), Some(".lnk"));
-        assert_eq!(hidden_ext_for(&file("Site.URL"), no_links).as_deref(), Some(".URL"));
-        assert_eq!(hidden_ext_for(&file("Tool.AppRef-MS"), no_links).as_deref(), Some(".AppRef-MS"));
-        assert_eq!(hidden_ext_for(&file("report.pdf"), no_links), None);
-        assert_eq!(hidden_ext_for(&dir("dir.lnk"), no_links), None);
-        assert_eq!(hidden_ext_for(&file(".lnk"), no_links), None);
-        assert_eq!(hidden_ext_for(&file("report.pdf"), none).as_deref(), Some(".pdf"));
+        assert_eq!(hidden_ext_of("4-Media.lnk", false, all), None);
+        assert_eq!(hidden_ext_of("4-Media.lnk", false, no_links).as_deref(), Some(".lnk"));
+        assert_eq!(hidden_ext_of("Site.URL", false, no_links).as_deref(), Some(".URL"));
+        assert_eq!(hidden_ext_of("Tool.AppRef-MS", false, no_links).as_deref(), Some(".AppRef-MS"));
+        assert_eq!(hidden_ext_of("report.pdf", false, no_links), None);
+        assert_eq!(hidden_ext_of("dir.lnk", true, no_links), None);
+        assert_eq!(hidden_ext_of(".lnk", false, no_links), None);
+        assert_eq!(hidden_ext_of("report.pdf", false, none).as_deref(), Some(".pdf"));
     }
 }

@@ -93,13 +93,13 @@ impl FolderView {
             .iter()
             .map(|&ei| {
                 let hidden_ext = self.hidden_extension(ei, cx);
-                let name = self.entry(ei).name.to_string();
+                let current = self.name_on_disk(ei);
                 let text = match &hidden_ext {
-                    Some(ext) => name[..name.len() - ext.len()].to_string(),
-                    None => name,
+                    Some(ext) => current[..current.len() - ext.len()].to_string(),
+                    None => current.clone(),
                 };
                 let e = self.entry(ei);
-                let shown_ext = if e.is_dir() || hidden_ext.is_some() { String::new() } else { e.name[e.stem_len()..].to_string() };
+                let shown_ext = if e.is_dir() || hidden_ext.is_some() { String::new() } else { crate::ops::name_parts(&current, false).1.to_string() };
                 Item { ei, old: e.name.to_string(), text, hidden_ext, shown_ext }
             })
             .collect();
@@ -107,7 +107,9 @@ impl FolderView {
         // the cursor at the end of the name (before a shown extension): a selection replaced would replace different parts of names of
         // different lengths
         let e = self.entry(lead);
-        let at = if e.is_dir() || self.hidden_extension(lead, cx).is_some() { lead_text.len() } else { e.stem_len().min(lead_text.len()) };
+        let current = self.name_on_disk(lead);
+        let stem_len = crate::ops::name_parts(&current, e.is_dir()).0.len();
+        let at = if e.is_dir() || self.hidden_extension(lead, cx).is_some() { lead_text.len() } else { stem_len.min(lead_text.len()) };
         // the leading box holds the name in the isolate the row shows it in (issue 3527)
         let (lead_shown, name_at) = crate::rtl::edit_text(&lead_text);
         let (input, sub) = if self.uses_multiline_rename() {
@@ -221,7 +223,7 @@ impl FolderView {
         let mut problems: Vec<String> = Vec::new();
         for it in &m.items {
             let e = self.entry(it.ei);
-            let old = e.name.to_string();
+            let old = self.name_on_disk(it.ei);
             let shown = m.shown(it.ei, e.modified_ms, e.created_ms).unwrap_or_default();
             let mut text = shown.trim().to_string();
             if fix {

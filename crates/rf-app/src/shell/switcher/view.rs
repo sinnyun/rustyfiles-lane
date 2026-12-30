@@ -729,7 +729,7 @@ impl Render for SwitcherView {
             let live = matches!(self.pictures.get(i), Some(Some(Picture::Live(_))));
             let icon_side = self.layout.small_icon();
             let big = self.layout.large_icon();
-            let title: SharedString = if item.title.trim().is_empty() { t!("(adsız)").into() } else { item.title.clone().into() };
+            let title: SharedString = item.shown_title().map_or_else(|| t!("(adsız)").into(), SharedString::from);
             let picture_box = div()
                 .absolute()
                 .left(lg(pic.left - card.left))
